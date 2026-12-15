@@ -1,0 +1,13 @@
+name:jasper
+version:0.1.0
+description:A complete JSON library (RFC 8259): strict parser into a value tree, serializer, JSON Pointer, a streaming writer, a pull parser and JSON Lines.
+license:MIT OR Apache-2.0
+category:serialization
+category:web-development
+keyword:json
+keyword:parser
+keyword:serializer
+keyword:json-pointer
+keyword:rfc8259
+keyword:ndjson
+keyword:streaming

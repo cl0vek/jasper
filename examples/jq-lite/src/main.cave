@@ -1,0 +1,94 @@
+// jq-lite: print the value at a JSON Pointer in a JSON file.
+//
+//     jq-lite [--compact] FILE [POINTER]
+//
+// POINTER is an RFC 6901 JSON Pointer such as `/servers/0/name` (`~1` stands
+// for a slash inside a key, `~0` for a tilde); without one, or with the empty
+// pointer, the whole document is printed. The value is printed as JSON,
+// indented by two spaces, or on one line with `--compact`.
+//
+// Exit status: 0 on success, 1 when the file cannot be read, is not valid
+// JSON (the message gives the line and column) or has nothing at the
+// pointer, and 2 for a usage error.
+
+// Writes "jq-lite: NAME: " and `detail` to stderr, and returns 1.
+fn complain(name: &bytes, detail: &bytes) -> i32 {
+    var msg: bytes = seq_new()
+    std::append_str(&mut msg, "jq-lite: ")
+    std::append_bytes(&mut msg, name)
+    std::append_str(&mut msg, ": ")
+    std::append_bytes(&mut msg, detail)
+    push(msg, '\n')
+    let w = fs::write_all(2, &msg)
+    return 1
+}
+
+fn usage() -> i32 {
+    let w = fs::write_str(2, "usage: jq-lite [--compact] FILE [POINTER]\n")
+    return 2
+}
+
+fn main() -> i32 {
+    var compact = false
+    var file: bytes = seq_new()
+    var pointer: bytes = seq_new()
+    var positional = 0
+    for i in 1..args::count() {
+        var arg: bytes = seq_new()
+        let got = args::get(i, &mut arg)
+        if std::bytes_eq_str(&arg, "--compact") {
+            compact = true
+        } else if positional == 0 {
+            file = arg
+            positional = 1
+        } else if positional == 1 {
+            pointer = arg
+            positional = 2
+        } else {
+            return usage()
+        }
+    }
+    if positional == 0 {
+        return usage()
+    }
+    var detail: bytes = seq_new()
+    match fs::read_all_bytes(&file) {
+        Ok(text) => {
+            match jasper::parse(&text) {
+                Ok(doc) => {
+                    let id = jasper::pointer_from(&doc, 0, &pointer)
+                    if id < 0 {
+                        std::append_str(&mut detail, "nothing at ")
+                        std::append_bytes(&mut detail, &pointer)
+                        return complain(&file, &detail)
+                    }
+                    var out: bytes = seq_new()
+                    var options = jasper::pretty_options(2)
+                    if compact {
+                        options = jasper::compact_options()
+                    }
+                    match jasper::serialize(&doc, id, &options, &mut out) {
+                        Ok(done) => { }
+                        Err(e) => {
+                            std::append_str(&mut detail, "cannot print the value")
+                            return complain(&file, &detail)
+                        }
+                    }
+                    push(out, '\n')
+                    if !fs::write_all(1, &out) {
+                        return 1
+                    }
+                    return 0
+                }
+                Err(e) => {
+                    jasper::append_error(&mut detail, e)
+                    return complain(&file, &detail)
+                }
+            }
+        }
+        Err(e) => {
+            std::append_str(&mut detail, "cannot read file")
+            return complain(&file, &detail)
+        }
+    }
+}

@@ -1,0 +1,70 @@
+// jsonfmt: validate and reformat JSON from standard input.
+//
+//     jsonfmt [--compact | --tabs] [--sort-keys] [--ascii] [--relaxed] < in.json > out.json
+//
+// Reads one JSON text and writes it indented by two spaces (`--tabs`: one
+// tab per level; `--compact`: on one line). `--sort-keys` orders the members
+// of every object by key, `--ascii` writes characters above U+007F as
+// `\uXXXX`, and `--relaxed` accepts comments, trailing commas and a byte
+// order mark in the input. Numbers are written exactly as they were read.
+//
+// Exit status: 0 on success; 1 when the input is not valid JSON, with the
+// line and column of the fault on standard error; 2 for a usage error.
+
+fn main() -> i32 {
+    var options = jasper::pretty_options(2)
+    var parsing = jasper::parse_options()
+    for i in 1..args::count() {
+        var arg: bytes = seq_new()
+        let got = args::get(i, &mut arg)
+        if std::bytes_eq_str(&arg, "--compact") {
+            options.indent = 0
+            options.indent_tabs = false
+        } else if std::bytes_eq_str(&arg, "--tabs") {
+            options.indent_tabs = true
+        } else if std::bytes_eq_str(&arg, "--sort-keys") {
+            options.sort_keys = true
+        } else if std::bytes_eq_str(&arg, "--ascii") {
+            options.escape_non_ascii = true
+        } else if std::bytes_eq_str(&arg, "--relaxed") {
+            parsing.allow_comments = true
+            parsing.allow_trailing_commas = true
+            parsing.allow_bom = true
+        } else {
+            let w = fs::write_str(2, "usage: jsonfmt [--compact | --tabs] [--sort-keys] [--ascii] [--relaxed] < in.json\n")
+            return 2
+        }
+    }
+    var input: bytes = seq_new()
+    match fs::read_stdin(&mut input) {
+        Ok(count) => { }
+        Err(e) => {
+            let w = fs::write_str(2, "jsonfmt: cannot read standard input\n")
+            return 1
+        }
+    }
+    match jasper::parse_with(&input, &parsing) {
+        Ok(doc) => {
+            var out: bytes = seq_new()
+            match jasper::serialize(&doc, 0, &options, &mut out) {
+                Ok(done) => { }
+                Err(e) => {
+                    let w = fs::write_str(2, "jsonfmt: output too large\n")
+                    return 1
+                }
+            }
+            push(out, '\n')
+            if !fs::write_all(1, &out) {
+                return 1
+            }
+            return 0
+        }
+        Err(e) => {
+            var msg = std::bytes_from_str("jsonfmt: ")
+            jasper::append_error(&mut msg, e)
+            push(msg, '\n')
+            let w = fs::write_all(2, &msg)
+            return 1
+        }
+    }
+}

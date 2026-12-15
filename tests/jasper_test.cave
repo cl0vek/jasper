@@ -1,0 +1,4444 @@
+// Tests for Jasper. Run from the package directory:
+//
+//     cave test tests/jasper_test.cave --dep jasper=src
+//
+// The first part tests each feature of the library: values, options, error
+// positions, paths and JSON Pointer (with every example of RFC 6901 section
+// 5), building and editing, serializing, the streaming writer, the pull
+// parser, JSON Lines, and robustness against truncated and corrupted input.
+//
+// The second part follows Nicolas Seriot's JSONTestSuite
+// (https://github.com/nst/JSONTestSuite), written out from its cases: `y_`
+// texts every parser must accept, `n_` texts every parser must reject, and
+// `i_` texts where RFC 8259 leaves the choice to the implementation; each
+// `i_` test says what Jasper decides. Every accepted text goes through `yes`,
+// which also checks that it survives serializing and parsing back in three
+// formats, a deep copy, a walk by the pull parser, and truncation at every
+// offset. Every rejected text goes through `no`, which checks the error's
+// kind and byte offset from `parse` and from the pull parser.
+
+use std::Option
+use std::Result
+use jasper::Document
+use jasper::ErrorKind
+use jasper::Kind
+use jasper::ParseError
+use jasper::ParseOptions
+use jasper::SerializeOptions
+use jasper::SerializeError
+use jasper::Duplicates
+use jasper::NonFinite
+use jasper::Token
+use jasper::TokenKind
+use jasper::WriterError
+use jasper::Writer
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn ek(k: ErrorKind) -> i32 {
+    match k {
+        UnexpectedEnd => { return 1 }
+        UnexpectedCharacter => { return 2 }
+        TrailingCharacters => { return 3 }
+        InvalidLiteral => { return 4 }
+        InvalidNumber => { return 5 }
+        NumberOutOfRange => { return 6 }
+        UnterminatedString => { return 7 }
+        ControlCharacter => { return 8 }
+        InvalidEscape => { return 9 }
+        LoneSurrogate => { return 10 }
+        InvalidUtf8 => { return 11 }
+        ExpectedKey => { return 12 }
+        ExpectedColon => { return 13 }
+        ExpectedCommaOrEnd => { return 14 }
+        TrailingComma => { return 15 }
+        UnterminatedComment => { return 16 }
+        DuplicateKey => { return 17 }
+        TooDeep => { return 18 }
+        TooManyNodes => { return 19 }
+    }
+}
+
+fn kc(k: Kind) -> i32 {
+    match k {
+        Missing => { return 0 }
+        Null => { return 1 }
+        Bool => { return 2 }
+        Integer => { return 3 }
+        Float => { return 4 }
+        String => { return 5 }
+        Array => { return 6 }
+        Object => { return 7 }
+    }
+}
+
+fn tk(k: TokenKind) -> i32 {
+    match k {
+        BeginObject => { return 1 }
+        EndObject => { return 2 }
+        BeginArray => { return 3 }
+        EndArray => { return 4 }
+        Key => { return 5 }
+        String => { return 6 }
+        Number => { return 7 }
+        True => { return 8 }
+        False => { return 9 }
+        Null => { return 10 }
+        End => { return 11 }
+        Error => { return 12 }
+    }
+}
+
+fn wk(k: WriterError) -> i32 {
+    match k {
+        None => { return 0 }
+        ValueWithoutKey => { return 1 }
+        KeyNotExpected => { return 2 }
+        KeyWithoutValue => { return 3 }
+        MismatchedEnd => { return 4 }
+        UnbalancedEnd => { return 5 }
+        ValueAfterEnd => { return 6 }
+        Incomplete => { return 7 }
+        NonFiniteNumber => { return 8 }
+        InvalidUtf8 => { return 9 }
+        MissingNode => { return 10 }
+        OutputTooLarge => { return 11 }
+    }
+}
+
+fn sk(k: SerializeError) -> i32 {
+    match k {
+        MissingNode => { return 1 }
+        NonFiniteNumber => { return 2 }
+        OutputTooLarge => { return 3 }
+    }
+}
+
+// Prints `what` when `cond` is false, and returns `cond`.
+fn check(cond: bool, what: &str) -> bool {
+    if !cond {
+        print(what)
+    }
+    return cond
+}
+
+// `text` with every apostrophe turned into a double quote, so JSON can be
+// written in a Cave string without escaping its quotes.
+fn q(text: &str) -> bytes {
+    var out: bytes = seq_new()
+    for i in 0..len(text) {
+        if text[i] == '\'' {
+            push(out, '"')
+        } else {
+            push(out, text[i])
+        }
+    }
+    return out
+}
+
+fn hex_digit(c: u8) -> u8 {
+    if c >= 'a' {
+        return c - 'a' + 10
+    }
+    return c - '0'
+}
+
+// The bytes written as lowercase hex digits in `text`.
+fn hex(text: &str) -> bytes {
+    var out: bytes = seq_new()
+    var i = 0
+    while i + 1 < len(text) {
+        push(out, hex_digit(text[i]) * 16 + hex_digit(text[i + 1]))
+        i += 2
+    }
+    return out
+}
+
+fn repeated(unit: &str, count: i32) -> bytes {
+    var out: bytes = seq_new()
+    for i in 0..count {
+        std::append_str(&mut out, unit)
+    }
+    return out
+}
+
+fn nested_arrays(depth: i32) -> bytes {
+    var out = repeated("[", depth)
+    for i in 0..depth {
+        push(out, ']')
+    }
+    return out
+}
+
+fn show_error(e: ParseError) {
+    var msg: bytes = seq_new()
+    jasper::append_error(&mut msg, e)
+    print(&msg)
+}
+
+// A document that no test expects, returned when loading fails.
+fn failed_load() -> Document {
+    var doc = jasper::new_document()
+    let done = jasper::set_str(&mut doc, 0, "load failed")
+    return doc
+}
+
+fn load_bytes(input: &bytes) -> Document {
+    match jasper::parse(input) {
+        Ok(doc) => { return doc }
+        Err(e) => {
+            show_error(e)
+            return failed_load()
+        }
+    }
+}
+
+fn load_with(input: &bytes, options: &ParseOptions) -> Document {
+    match jasper::parse_with(input, options) {
+        Ok(doc) => { return doc }
+        Err(e) => {
+            show_error(e)
+            return failed_load()
+        }
+    }
+}
+
+// Parses `text`, in which apostrophes stand for double quotes.
+fn load(text: &str) -> Document {
+    let b = q(text)
+    return load_bytes(&b)
+}
+
+fn ser(doc: &Document, id: i32, options: &SerializeOptions) -> bytes {
+    var out: bytes = seq_new()
+    match jasper::serialize(doc, id, options, &mut out) {
+        Ok(done) => { }
+        Err(e) => { std::append_str(&mut out, "<serialize error>") }
+    }
+    return out
+}
+
+fn compact(doc: &Document, id: i32) -> bytes {
+    let o = jasper::compact_options()
+    return ser(doc, id, &o)
+}
+
+// Whether `got` is `want`, in which apostrophes stand for double quotes.
+fn same(got: &bytes, want: &str) -> bool {
+    let w = q(want)
+    if std::bytes_eq(got, &w) {
+        return true
+    }
+    print("got:")
+    print(got)
+    print("want:")
+    print(&w)
+    return false
+}
+
+// Whether `got` is exactly `want`.
+fn exact(got: &bytes, want: &str) -> bool {
+    if std::bytes_eq_str(got, want) {
+        return true
+    }
+    print("got:")
+    print(got)
+    print("want:")
+    print(want)
+    return false
+}
+
+// Whether the compact form of the value at `id` is `want` (apostrophes for
+// quotes).
+fn is_json(doc: &Document, id: i32, want: &str) -> bool {
+    let got = compact(doc, id)
+    return same(&got, want)
+}
+
+fn i64_is(doc: &Document, id: i32, want: i64) -> bool {
+    match jasper::as_i64(doc, id) {
+        Some(v) => { return check(v == want, "wrong integer") }
+        None => { return check(false, "not an integer") }
+    }
+}
+
+fn f64_is(doc: &Document, id: i32, want: f64) -> bool {
+    match jasper::as_f64(doc, id) {
+        Some(v) => { return check(v == want, "wrong float") }
+        None => { return check(false, "not a number") }
+    }
+}
+
+fn bool_is(doc: &Document, id: i32, want: bool) -> bool {
+    match jasper::as_bool(doc, id) {
+        Some(v) => { return check(v == want, "wrong bool") }
+        None => { return check(false, "not a bool") }
+    }
+}
+
+fn no_i64(doc: &Document, id: i32) -> bool {
+    match jasper::as_i64(doc, id) {
+        Some(v) => { return false }
+        None => { return true }
+    }
+}
+
+fn no_f64(doc: &Document, id: i32) -> bool {
+    match jasper::as_f64(doc, id) {
+        Some(v) => { return false }
+        None => { return true }
+    }
+}
+
+fn no_bool(doc: &Document, id: i32) -> bool {
+    match jasper::as_bool(doc, id) {
+        Some(v) => { return false }
+        None => { return true }
+    }
+}
+
+fn kind_is(doc: &Document, id: i32, want: Kind) -> bool {
+    return check(kc(jasper::kind(doc, id)) == kc(want), "wrong kind")
+}
+
+fn string_is(doc: &Document, id: i32, want: &str) -> bool {
+    var got: bytes = seq_new()
+    if !jasper::string_copy(doc, id, &mut got) {
+        return check(false, "not a string")
+    }
+    return exact(&got, want) && jasper::string_eq(doc, id, want) && jasper::string_len(doc, id) == len(want)
+}
+
+fn string_is_hex(doc: &Document, id: i32, want: &str) -> bool {
+    var got: bytes = seq_new()
+    if !jasper::string_copy(doc, id, &mut got) {
+        return check(false, "not a string")
+    }
+    let w = hex(want)
+    return check(std::bytes_eq(&got, &w), "wrong string bytes")
+}
+
+fn key_is(doc: &Document, id: i32, i: i32, want: &str) -> bool {
+    var got: bytes = seq_new()
+    if !jasper::object_key_at(doc, id, i, &mut got) {
+        return check(false, "no such member")
+    }
+    return exact(&got, want)
+}
+
+fn number_text_is(doc: &Document, id: i32, want: &str) -> bool {
+    var got: bytes = seq_new()
+    if !jasper::number_text(doc, id, &mut got) {
+        return check(false, "not a number")
+    }
+    return exact(&got, want)
+}
+
+// Serializes `doc` with `options`, parses the result back, and checks that
+// the value is unchanged.
+fn survives(doc: &Document, options: &SerializeOptions) -> bool {
+    let text = ser(doc, 0, options)
+    match jasper::parse(&text) {
+        Ok(back) => {
+            if !jasper::equal(doc, 0, &back, 0) || !jasper::equal(&back, 0, doc, 0) {
+                print("changed by serializing:")
+                print(&text)
+                return false
+            }
+            return true
+        }
+        Err(e) => {
+            print("serialized form does not parse:")
+            print(&text)
+            show_error(e)
+            return false
+        }
+    }
+}
+
+// Walks `input` with the pull parser. Returns the number of tokens before
+// `End`, or -1 when it reports an error or the containers do not balance.
+fn walk(input: &bytes, options: &ParseOptions) -> i32 {
+    var r = jasper::reader_new(options)
+    var count = 0
+    var depth = 0
+    while true {
+        let t = jasper::next_token(&mut r, input)
+        let k = tk(t.kind)
+        if k == 12 {
+            return -1
+        }
+        if k == 11 {
+            break
+        }
+        if k == 1 || k == 3 {
+            depth += 1
+        }
+        if k == 2 || k == 4 {
+            depth -= 1
+        }
+        if depth != jasper::reader_depth(&r) {
+            return -1
+        }
+        count += 1
+    }
+    if depth != 0 {
+        return -1
+    }
+    return count
+}
+
+// `input` must parse, and the document must survive compact, pretty and
+// sorted-canonical serialization, a deep copy and a walk by the pull parser.
+// Parsing any prefix of it must not trap.
+fn yes_bytes(input: &bytes) -> bool {
+    let options = jasper::parse_options()
+    match jasper::parse(input) {
+        Ok(doc) => {
+            let plain = jasper::compact_options()
+            let pretty = jasper::pretty_options(2)
+            var sorted = jasper::compact_options()
+            sorted.sort_keys = true
+            sorted.canonical_numbers = true
+            sorted.escape_non_ascii = true
+            sorted.escape_html = true
+            sorted.escape_slash = true
+            if !survives(&doc, &plain) || !survives(&doc, &pretty) || !survives(&doc, &sorted) {
+                return false
+            }
+            // Compact output is a fixed point.
+            let once = ser(&doc, 0, &plain)
+            let again_doc = load_bytes(&once)
+            let twice = ser(&again_doc, 0, &plain)
+            if !check(std::bytes_eq(&once, &twice), "compact output changes when repeated") {
+                return false
+            }
+            var dup = jasper::new_document()
+            if !jasper::copy(&mut dup, 0, &doc, 0) || !jasper::equal(&doc, 0, &dup, 0) {
+                return check(false, "copy differs")
+            }
+            if !check(walk(input, &options) >= 1, "the pull parser disagrees") {
+                return false
+            }
+        }
+        Err(e) => {
+            show_error(e)
+            return false
+        }
+    }
+    for cut in 0..len(input) {
+        match jasper::parse(input[0:cut]) {
+            Ok(doc) => { }
+            Err(e) => { }
+        }
+    }
+    return true
+}
+
+fn yes(text: &str) -> bool {
+    let b = std::bytes_from_str(text)
+    return yes_bytes(&b)
+}
+
+fn yes_hex(text: &str) -> bool {
+    let b = hex(text)
+    return yes_bytes(&b)
+}
+
+// `input` must be rejected by `parse_with` with this kind at this offset;
+// the pull parser must report the same, except for the three errors only the
+// tree builder can find.
+fn no_with(input: &bytes, options: &ParseOptions, kind: ErrorKind, offset: i32) -> bool {
+    let want = ek(kind)
+    match jasper::parse_with(input, options) {
+        Ok(doc) => {
+            print("accepted:")
+            print(input)
+            return false
+        }
+        Err(e) => {
+            if ek(e.kind) != want || e.offset != offset {
+                print("wrong error:")
+                show_error(e)
+                print(e.offset)
+                return false
+            }
+        }
+    }
+    if want == 6 || want == 17 || want == 19 {
+        return true
+    }
+    var r = jasper::reader_new(options)
+    while true {
+        let t = jasper::next_token(&mut r, input)
+        let k = tk(t.kind)
+        if k == 11 {
+            return check(false, "the pull parser accepted it")
+        }
+        if k == 12 {
+            break
+        }
+    }
+    match jasper::reader_error(&r) {
+        Some(e) => { return check(ek(e.kind) == want && e.offset == offset, "the pull parser reports another error") }
+        None => { return check(false, "no reader error") }
+    }
+}
+
+fn no_bytes(input: &bytes, kind: ErrorKind, offset: i32) -> bool {
+    let options = jasper::parse_options()
+    return no_with(input, &options, kind, offset)
+}
+
+fn no(text: &str, kind: ErrorKind, offset: i32) -> bool {
+    let b = std::bytes_from_str(text)
+    return no_bytes(&b, kind, offset)
+}
+
+fn no_hex(text: &str, kind: ErrorKind, offset: i32) -> bool {
+    let b = hex(text)
+    return no_bytes(&b, kind, offset)
+}
+
+// Options with every relaxation on.
+fn relaxed() -> ParseOptions {
+    var o = jasper::parse_options()
+    o.allow_comments = true
+    o.allow_trailing_commas = true
+    o.allow_bom = true
+    o.replace_lone_surrogates = true
+    return o
+}
+
+// ---------------------------------------------------------------------------
+// Values
+// ---------------------------------------------------------------------------
+
+fn test_kinds_of_every_value() -> bool {
+    let doc = load("[null, true, false, 1, 1.5, 'x', [], {}]")
+    return kind_is(&doc, 0, Kind::Array) &&
+        kind_is(&doc, jasper::array_at(&doc, 0, 0), Kind::Null) &&
+        kind_is(&doc, jasper::array_at(&doc, 0, 1), Kind::Bool) &&
+        kind_is(&doc, jasper::array_at(&doc, 0, 2), Kind::Bool) &&
+        kind_is(&doc, jasper::array_at(&doc, 0, 3), Kind::Integer) &&
+        kind_is(&doc, jasper::array_at(&doc, 0, 4), Kind::Float) &&
+        kind_is(&doc, jasper::array_at(&doc, 0, 5), Kind::String) &&
+        kind_is(&doc, jasper::array_at(&doc, 0, 6), Kind::Array) &&
+        kind_is(&doc, jasper::array_at(&doc, 0, 7), Kind::Object) &&
+        jasper::node_count(&doc) == 9
+}
+
+fn test_ids_follow_document_order() -> bool {
+    let doc = load("{'a': [1, 2], 'b': {'c': 3}}")
+    // Root 0, array 1, 1 and 2 at ids 2 and 3, object 4, 3 at id 5.
+    return jasper::get(&doc, 0, "a") == 1 && jasper::array_at(&doc, 1, 0) == 2 &&
+        jasper::array_at(&doc, 1, 1) == 3 && jasper::get(&doc, 0, "b") == 4 &&
+        jasper::get(&doc, 4, "c") == 5
+}
+
+fn test_missing_ids_read_as_absent() -> bool {
+    let doc = load("[1]")
+    var out: bytes = seq_new()
+    var ok = true
+    var id = -3
+    while id < 6 {
+        if id < 0 || id > 1 {
+            ok = kind_is(&doc, id, Kind::Missing) && no_i64(&doc, id) && no_f64(&doc, id) && no_bool(&doc, id) && ok
+            ok = !jasper::is_null(&doc, id) && jasper::string_len(&doc, id) == -1 && ok
+            ok = !jasper::string_copy(&doc, id, &mut out) && !jasper::string_eq(&doc, id, "") && ok
+            ok = jasper::array_len(&doc, id) == 0 && jasper::array_at(&doc, id, 0) == -1 && ok
+            ok = jasper::object_len(&doc, id) == 0 && jasper::object_value_at(&doc, id, 0) == -1 && ok
+            ok = !jasper::object_key_at(&doc, id, 0, &mut out) && jasper::get(&doc, id, "a") == -1 && ok
+            ok = !jasper::number_text(&doc, id, &mut out) && jasper::get_path_from(&doc, id, "") == -1 && ok
+            ok = jasper::pointer_from(&doc, id, &out) == -1 && ok
+        }
+        id += 1
+    }
+    return ok && len(out) == 0
+}
+
+fn test_literals() -> bool {
+    let doc = load("[true, false, null]")
+    return bool_is(&doc, 1, true) && bool_is(&doc, 2, false) && jasper::is_null(&doc, 3) &&
+        no_bool(&doc, 3) && !jasper::is_null(&doc, 1) && !jasper::is_null(&doc, 0)
+}
+
+fn test_integer_limits() -> bool {
+    let doc = load("[9223372036854775807, -9223372036854775808, 0, -1]")
+    let max: i64 = 9223372036854775807
+    let min = -max - 1
+    return i64_is(&doc, 1, max) && i64_is(&doc, 2, min) && i64_is(&doc, 3, 0) && i64_is(&doc, 4, -1) &&
+        kind_is(&doc, 1, Kind::Integer) && kind_is(&doc, 2, Kind::Integer) &&
+        is_json(&doc, 0, "[9223372036854775807,-9223372036854775808,0,-1]")
+}
+
+fn test_integer_beyond_i64_is_a_float_with_its_digits() -> bool {
+    let doc = load("[9223372036854775808, -9223372036854775809, 123456789012345678901234567890]")
+    return kind_is(&doc, 1, Kind::Float) && kind_is(&doc, 2, Kind::Float) && no_i64(&doc, 1) &&
+        f64_is(&doc, 1, 9223372036854775808.0) && f64_is(&doc, 2, -9223372036854775808.0) &&
+        number_text_is(&doc, 1, "9223372036854775808") &&
+        number_text_is(&doc, 2, "-9223372036854775809") &&
+        number_text_is(&doc, 3, "123456789012345678901234567890") &&
+        is_json(&doc, 0, "[9223372036854775808,-9223372036854775809,123456789012345678901234567890]")
+}
+
+fn test_minus_zero_is_a_float() -> bool {
+    let doc = load("[-0, 0, -0.0, -0e5]")
+    var canonical = jasper::compact_options()
+    canonical.canonical_numbers = true
+    let text = ser(&doc, 0, &canonical)
+    return kind_is(&doc, 1, Kind::Float) && f64_is(&doc, 1, 0.0) && no_i64(&doc, 1) &&
+        kind_is(&doc, 2, Kind::Integer) && number_text_is(&doc, 1, "-0") &&
+        is_json(&doc, 0, "[-0,0,-0.0,-0e5]") && exact(&text, "[-0.0,0,-0.0,-0.0]")
+}
+
+fn test_integer_as_f64() -> bool {
+    let doc = load("[3, -7, 9007199254740993]")
+    return f64_is(&doc, 1, 3.0) && f64_is(&doc, 2, -7.0) && f64_is(&doc, 3, 9007199254740992.0) &&
+        i64_is(&doc, 3, 9007199254740993)
+}
+
+fn test_floats_are_not_integers() -> bool {
+    let doc = load("[1.0, 1e3, 10E-1, 2.5]")
+    return no_i64(&doc, 1) && no_i64(&doc, 2) && no_i64(&doc, 3) && f64_is(&doc, 1, 1.0) &&
+        f64_is(&doc, 2, 1000.0) && f64_is(&doc, 3, 1.0) && f64_is(&doc, 4, 2.5)
+}
+
+fn test_float_forms() -> bool {
+    let doc = load("[0.1, -0.25, 1e2, 1E2, 1e+2, 1e-2, 12.5e1, 0e0, 0.0]")
+    return f64_is(&doc, 1, 0.1) && f64_is(&doc, 2, -0.25) && f64_is(&doc, 3, 100.0) &&
+        f64_is(&doc, 4, 100.0) && f64_is(&doc, 5, 100.0) && f64_is(&doc, 6, 0.01) &&
+        f64_is(&doc, 7, 125.0) && f64_is(&doc, 8, 0.0) && f64_is(&doc, 9, 0.0)
+}
+
+fn test_float_extremes() -> bool {
+    let doc = load("[1.7976931348623157e308, 5e-324, 2.2250738585072014e-308, -1.7976931348623157e308]")
+    let max = 1.7976931348623157e308
+    return f64_is(&doc, 1, max) && f64_is(&doc, 2, 5.0e-324) && f64_is(&doc, 3, 2.2250738585072014e-308) &&
+        f64_is(&doc, 4, -max)
+}
+
+// Decimal texts that sit on or beside the midpoint of two doubles.
+fn test_floats_are_correctly_rounded() -> bool {
+    let doc = load("[1.00000000000000011102230246251565404236316680908203125, 1.00000000000000011102230246251565404236316680908203126, 0.30000000000000004, 9007199254740993.0, 2.2250738585072011e-308, 0.1e-5, 123456789.12345678e-5, 8.5e15, 4.35, 0.000001]")
+    return f64_is(&doc, 1, 1.0) && f64_is(&doc, 2, 1.0000000000000002) && f64_is(&doc, 3, 0.1 + 0.2) &&
+        f64_is(&doc, 4, 9007199254740992.0) && f64_is(&doc, 5, 2.225073858507201e-308) &&
+        f64_is(&doc, 6, 0.000001) && f64_is(&doc, 7, 1234.5678912345678) &&
+        f64_is(&doc, 8, 8500000000000000.0) && f64_is(&doc, 9, 4.35) && f64_is(&doc, 10, 1.0e-6)
+}
+
+fn test_number_underflow_is_zero() -> bool {
+    let doc = load("[1e-400, -1e-400, 0.0000000001e-320]")
+    return f64_is(&doc, 1, 0.0) && f64_is(&doc, 2, 0.0) && number_text_is(&doc, 1, "1e-400") &&
+        kind_is(&doc, 3, Kind::Float)
+}
+
+fn test_number_overflow_is_an_error() -> bool {
+    let big = repeated("9", 400)
+    return no("1e309", ErrorKind::NumberOutOfRange, 0) && no("[1, -1e309]", ErrorKind::NumberOutOfRange, 4) &&
+        no("1.8e308", ErrorKind::NumberOutOfRange, 0) && no_bytes(&big, ErrorKind::NumberOutOfRange, 0) &&
+        yes("1.7976931348623158e308")
+}
+
+// The source text of a number comes back unchanged, whether it was kept or
+// is regenerated from the value.
+fn test_number_text_is_the_source_text() -> bool {
+    let doc = load("[1.50, 1E+2, 0.5, -12.25, 123456789012.345, 0.05, 100.5, 1.0, 0.1, 99999999999999.9, 0.123456789012345, 1234567890123456.7, 5e-1, 12, -7, 0.10, 9.999999999999999, 0.3, 123456.789]")
+    return number_text_is(&doc, 1, "1.50") && number_text_is(&doc, 2, "1E+2") && number_text_is(&doc, 3, "0.5") &&
+        number_text_is(&doc, 4, "-12.25") && number_text_is(&doc, 5, "123456789012.345") &&
+        number_text_is(&doc, 6, "0.05") && number_text_is(&doc, 7, "100.5") && number_text_is(&doc, 8, "1.0") &&
+        number_text_is(&doc, 9, "0.1") && number_text_is(&doc, 10, "99999999999999.9") &&
+        number_text_is(&doc, 11, "0.123456789012345") && number_text_is(&doc, 12, "1234567890123456.7") &&
+        number_text_is(&doc, 13, "5e-1") && number_text_is(&doc, 14, "12") && number_text_is(&doc, 15, "-7") &&
+        number_text_is(&doc, 16, "0.10") && number_text_is(&doc, 17, "9.999999999999999") &&
+        number_text_is(&doc, 18, "0.3") && number_text_is(&doc, 19, "123456.789") &&
+        is_json(&doc, 0, "[1.50,1E+2,0.5,-12.25,123456789012.345,0.05,100.5,1.0,0.1,99999999999999.9,0.123456789012345,1234567890123456.7,5e-1,12,-7,0.10,9.999999999999999,0.3,123456.789]")
+}
+
+fn test_number_text_of_other_kinds_is_refused() -> bool {
+    var doc = load("['1', true, null, [1], {}]")
+    var out: bytes = seq_new()
+    var ok = true
+    for id in 0..jasper::node_count(&doc) {
+        if id != 5 {
+            ok = !jasper::number_text(&doc, id, &mut out) && ok
+        }
+    }
+    let nan = jasper::array_push_f64(&mut doc, 0, 0.0 / 0.0)
+    let inf = jasper::array_push_f64(&mut doc, 0, 1.0 / 0.0)
+    return ok && !jasper::number_text(&doc, nan, &mut out) && !jasper::number_text(&doc, inf, &mut out) && len(out) == 0
+}
+
+fn test_long_fraction_is_kept_and_rounded() -> bool {
+    var text = std::bytes_from_str("0.")
+    for i in 0..5000 {
+        push(text, '3')
+    }
+    let doc = load_bytes(&text)
+    var back: bytes = seq_new()
+    return f64_is(&doc, 0, 0.3333333333333333) && jasper::number_text(&doc, 0, &mut back) && std::bytes_eq(&back, &text)
+}
+
+fn test_accessors_refuse_other_kinds() -> bool {
+    let doc = load("['12', 12, true, null, [1], {'a': 1}]")
+    var out: bytes = seq_new()
+    return no_i64(&doc, 1) && no_f64(&doc, 1) && no_bool(&doc, 2) && no_i64(&doc, 3) && no_f64(&doc, 3) &&
+        no_i64(&doc, 4) && no_bool(&doc, 4) && no_i64(&doc, 5) && no_i64(&doc, 7) &&
+        !jasper::string_copy(&doc, 2, &mut out) && jasper::string_len(&doc, 2) == -1 &&
+        !jasper::string_eq(&doc, 2, "12") && jasper::array_len(&doc, 7) == 0 && jasper::object_len(&doc, 5) == 0 &&
+        jasper::array_at(&doc, 7, 0) == -1 && jasper::object_value_at(&doc, 5, 0) == -1 &&
+        jasper::get(&doc, 5, "a") == -1 && len(out) == 0
+}
+
+// ---------------------------------------------------------------------------
+// Strings
+// ---------------------------------------------------------------------------
+
+fn test_string_escapes_decode() -> bool {
+    let text = std::bytes_from_str("\"\\\"\\\\\\/\\b\\f\\n\\r\\t\"")
+    let doc = load_bytes(&text)
+    return string_is_hex(&doc, 0, "225c2f080c0a0d09")
+}
+
+fn test_unicode_escapes_decode() -> bool {
+    let text = std::bytes_from_str("[\"\\u0041\\u00e9\\u20AC\\ud83d\\ude00\", \"\\u0000\", \"a\\u0000b\"]")
+    let doc = load_bytes(&text)
+    return string_is_hex(&doc, 1, "41c3a9e282acf09f9880") && string_is_hex(&doc, 2, "00") &&
+        jasper::string_len(&doc, 2) == 1 && string_is_hex(&doc, 3, "610062")
+}
+
+fn test_surrogate_pair_limits() -> bool {
+    let text = std::bytes_from_str("[\"\\ud800\\udc00\", \"\\udbff\\udfff\", \"\\uD7FF\", \"\\uE000\"]")
+    let doc = load_bytes(&text)
+    return string_is_hex(&doc, 1, "f0908080") && string_is_hex(&doc, 2, "f48fbfbf") &&
+        string_is_hex(&doc, 3, "ed9fbf") && string_is_hex(&doc, 4, "ee8080")
+}
+
+fn test_raw_utf8_is_kept() -> bool {
+    let doc = load("['é€😀', 'ascii', '']")
+    return string_is(&doc, 1, "é€😀") && jasper::string_len(&doc, 1) == 9 && string_is(&doc, 2, "ascii") &&
+        string_is(&doc, 3, "") && !jasper::string_eq(&doc, 2, "asci") && !jasper::string_eq(&doc, 2, "ascii ")
+}
+
+fn test_string_copy_appends() -> bool {
+    let doc = load("['ab', 'cd']")
+    var out = std::bytes_from_str("<")
+    return jasper::string_copy(&doc, 1, &mut out) && jasper::string_copy(&doc, 2, &mut out) && exact(&out, "<abcd")
+}
+
+// The first and last code point of each UTF-8 length, raw inside a string.
+fn test_utf8_boundaries_accepted() -> bool {
+    return yes_hex("22c28022") && yes_hex("22dfbf22") && yes_hex("22e0a08022") && yes_hex("22ed9fbf22") &&
+        yes_hex("22ee808022") && yes_hex("22efbfbf22") && yes_hex("22f090808022") && yes_hex("22f48fbfbf22")
+}
+
+fn test_utf8_overlong_rejected() -> bool {
+    return no_hex("22c08022", ErrorKind::InvalidUtf8, 1) && no_hex("22c1bf22", ErrorKind::InvalidUtf8, 1) &&
+        no_hex("22e09fbf22", ErrorKind::InvalidUtf8, 1) && no_hex("22f08fbfbf22", ErrorKind::InvalidUtf8, 1)
+}
+
+fn test_utf8_surrogates_and_out_of_range_rejected() -> bool {
+    return no_hex("22eda08022", ErrorKind::InvalidUtf8, 1) && no_hex("22edbfbf22", ErrorKind::InvalidUtf8, 1) &&
+        no_hex("22f490808022", ErrorKind::InvalidUtf8, 1) && no_hex("22f580808022", ErrorKind::InvalidUtf8, 1) &&
+        no_hex("22fe22", ErrorKind::InvalidUtf8, 1) && no_hex("22ff22", ErrorKind::InvalidUtf8, 1)
+}
+
+fn test_utf8_truncated_rejected() -> bool {
+    return no_hex("22c222", ErrorKind::InvalidUtf8, 1) && no_hex("22e28222", ErrorKind::InvalidUtf8, 1) &&
+        no_hex("22f09f9822", ErrorKind::InvalidUtf8, 1) && no_hex("228022", ErrorKind::InvalidUtf8, 1) &&
+        no_hex("2261bf22", ErrorKind::InvalidUtf8, 2) && no_hex("22c2", ErrorKind::InvalidUtf8, 1) &&
+        no_hex("22e282", ErrorKind::InvalidUtf8, 1) && no_hex("22f09f98", ErrorKind::InvalidUtf8, 1)
+}
+
+fn test_every_control_character_rejected_raw() -> bool {
+    var ok = true
+    for c in 0..32 {
+        var text: bytes = seq_new()
+        push(text, '"')
+        push(text, 'a')
+        push(text, c as u8)
+        push(text, '"')
+        ok = no_bytes(&text, ErrorKind::ControlCharacter, 2) && ok
+    }
+    return ok && yes_hex("22617f22")
+}
+
+fn test_every_control_character_accepted_escaped() -> bool {
+    var ok = true
+    let digits = "0123456789abcdef"
+    for c in 0..32 {
+        var text = std::bytes_from_str("\"\\u00")
+        push(text, digits[c / 16])
+        push(text, digits[c % 16])
+        push(text, '"')
+        let doc = load_bytes(&text)
+        var got: bytes = seq_new()
+        ok = jasper::string_copy(&doc, 0, &mut got) && len(got) == 1 && ok
+        if len(got) == 1 {
+            ok = got[0] == (c as u8) && ok
+        }
+        ok = yes_bytes(&text) && ok
+    }
+    return ok
+}
+
+// Of the 256 bytes that can follow a backslash, only the eight of RFC 8259
+// section 7 make an escape on their own (`\u` needs four hex digits).
+fn test_every_other_escape_rejected() -> bool {
+    var ok = true
+    var accepted = 0
+    for c in 0..256 {
+        var text: bytes = seq_new()
+        push(text, '"')
+        push(text, '\\')
+        push(text, c as u8)
+        push(text, '"')
+        match jasper::parse(&text) {
+            Ok(doc) => { accepted += 1 }
+            Err(e) => { ok = ek(e.kind) == 9 && e.offset == 1 && ok }
+        }
+    }
+    return ok && accepted == 8
+}
+
+fn test_unicode_escape_needs_four_hex_digits() -> bool {
+    return no("\"\\u\"", ErrorKind::InvalidEscape, 1) && no("\"\\u1\"", ErrorKind::InvalidEscape, 1) &&
+        no("\"\\u12\"", ErrorKind::InvalidEscape, 1) && no("\"\\u123\"", ErrorKind::InvalidEscape, 1) &&
+        no("\"\\u123g\"", ErrorKind::InvalidEscape, 1) && no("\"\\u 123\"", ErrorKind::InvalidEscape, 1) &&
+        no("\"\\u-123\"", ErrorKind::InvalidEscape, 1) && no("\"\\u12", ErrorKind::UnterminatedString, 0) &&
+        yes("\"\\uabcd\\uABCD\\uaBcD\"")
+}
+
+fn test_lone_surrogates_rejected_by_default() -> bool {
+    return no("\"\\ud800\"", ErrorKind::LoneSurrogate, 1) && no("\"\\udc00\"", ErrorKind::LoneSurrogate, 1) &&
+        no("\"a\\udbffb\"", ErrorKind::LoneSurrogate, 2) && no("\"\\ud800\\ud800\\udc00\"", ErrorKind::LoneSurrogate, 1) &&
+        no("\"\\ud800\\u0041\"", ErrorKind::LoneSurrogate, 1) && no("{\"\\udfff\":1}", ErrorKind::LoneSurrogate, 2)
+}
+
+fn test_lone_surrogates_replaced_on_request() -> bool {
+    var o = jasper::parse_options()
+    o.replace_lone_surrogates = true
+    let text = std::bytes_from_str("[\"\\ud800\", \"\\udc00x\", \"\\ud800\\ud800\\udc00\", \"\\ud800\\u0041\", \"\\udfff\\ud83d\\ude00\"]")
+    let doc = load_with(&text, &o)
+    let key = std::bytes_from_str("{\"\\ud800\": 1}")
+    let kdoc = load_with(&key, &o)
+    return string_is_hex(&doc, 1, "efbfbd") && string_is_hex(&doc, 2, "efbfbd78") &&
+        string_is_hex(&doc, 3, "efbfbdf0908080") && string_is_hex(&doc, 4, "efbfbd41") &&
+        string_is_hex(&doc, 5, "efbfbdf09f9880") && key_is(&kdoc, 0, 0, "\xef\xbf\xbd") &&
+        is_json(&doc, 1, "'\xef\xbf\xbd'")
+}
+
+fn test_unterminated_strings() -> bool {
+    return no("\"abc", ErrorKind::UnterminatedString, 0) && no("[\"abc", ErrorKind::UnterminatedString, 1) &&
+        no("\"abc\\", ErrorKind::UnterminatedString, 0) && no("\"abc\\\"", ErrorKind::UnterminatedString, 0) &&
+        no("{\"a", ErrorKind::UnterminatedString, 1) && no("{\"a\":\"", ErrorKind::UnterminatedString, 5)
+}
+
+fn test_megabyte_string() -> bool {
+    var text: bytes = seq_new()
+    push(text, '"')
+    for i in 0..1000000 {
+        push(text, ('a' as i32 + i % 26) as u8)
+    }
+    push(text, '"')
+    let doc = load_bytes(&text)
+    let back = compact(&doc, 0)
+    return jasper::string_len(&doc, 0) == 1000000 && std::bytes_eq(&back, &text)
+}
+
+// ---------------------------------------------------------------------------
+// White space and structure
+// ---------------------------------------------------------------------------
+
+fn test_whitespace_around_every_token() -> bool {
+    let doc = load(" \t\r\n{ \t\r\n'a' \t\r\n: \t\r\n[ \t\r\n1 \t\r\n, \t\r\n2 \t\r\n] \t\r\n, \t\r\n'b' \t\r\n: \t\r\nnull \t\r\n} \t\r\n")
+    return is_json(&doc, 0, "{'a':[1,2],'b':null}")
+}
+
+fn test_other_whitespace_rejected() -> bool {
+    return no("[\x0c1]", ErrorKind::UnexpectedCharacter, 1) && no("[\x0b1]", ErrorKind::UnexpectedCharacter, 1) &&
+        no_hex("5bc2a0315d", ErrorKind::UnexpectedCharacter, 1) && no_hex("5be280a8315d", ErrorKind::UnexpectedCharacter, 1) &&
+        no_hex("5befbbbf315d", ErrorKind::UnexpectedCharacter, 1) && no("[1\x0c]", ErrorKind::ExpectedCommaOrEnd, 2) &&
+        no("1\x00", ErrorKind::TrailingCharacters, 1)
+}
+
+fn test_empty_and_blank_input() -> bool {
+    return no("", ErrorKind::UnexpectedEnd, 0) && no(" ", ErrorKind::UnexpectedEnd, 1) &&
+        no("\n\n\t\r ", ErrorKind::UnexpectedEnd, 5)
+}
+
+fn test_trailing_characters() -> bool {
+    return no("1 2", ErrorKind::TrailingCharacters, 2) && no("{} x", ErrorKind::TrailingCharacters, 3) &&
+        no("[] []", ErrorKind::TrailingCharacters, 3) && no("\"a\" \"b\"", ErrorKind::TrailingCharacters, 4) &&
+        no("null,", ErrorKind::TrailingCharacters, 4) && no("true false", ErrorKind::TrailingCharacters, 5)
+}
+
+fn test_literal_errors() -> bool {
+    return no("nullx", ErrorKind::InvalidLiteral, 0) && no("truefalse", ErrorKind::InvalidLiteral, 0) &&
+        no("TRUE", ErrorKind::UnexpectedCharacter, 0) && no("nul", ErrorKind::UnexpectedEnd, 3) &&
+        no("t", ErrorKind::UnexpectedEnd, 1) && no("fals", ErrorKind::UnexpectedEnd, 4) &&
+        no("nulL", ErrorKind::InvalidLiteral, 0) && no("[true1]", ErrorKind::InvalidLiteral, 1) &&
+        no("false_", ErrorKind::InvalidLiteral, 0) && no("nan", ErrorKind::InvalidLiteral, 0)
+}
+
+fn test_number_errors() -> bool {
+    return no("-", ErrorKind::InvalidNumber, 1) && no("01", ErrorKind::InvalidNumber, 1) &&
+        no("1.", ErrorKind::InvalidNumber, 2) && no("1e", ErrorKind::InvalidNumber, 2) &&
+        no("1e+", ErrorKind::InvalidNumber, 3) && no("-a", ErrorKind::InvalidNumber, 1) &&
+        no("1.5.2", ErrorKind::InvalidNumber, 3) && no("0x10", ErrorKind::InvalidNumber, 1) &&
+        no("1_000", ErrorKind::InvalidNumber, 1) && no("--1", ErrorKind::InvalidNumber, 1) &&
+        no("1-", ErrorKind::InvalidNumber, 1) && no("00", ErrorKind::InvalidNumber, 1) &&
+        no("-00", ErrorKind::InvalidNumber, 2) && no("1e5.5", ErrorKind::InvalidNumber, 3) &&
+        no("+1", ErrorKind::UnexpectedCharacter, 0) && no(".5", ErrorKind::UnexpectedCharacter, 0)
+}
+
+fn test_structure_errors() -> bool {
+    return no("[1 2]", ErrorKind::ExpectedCommaOrEnd, 3) && no("{\"a\" 1}", ErrorKind::ExpectedColon, 5) &&
+        no("{\"a\":1 \"b\":2}", ErrorKind::ExpectedCommaOrEnd, 7) && no("{1:2}", ErrorKind::ExpectedKey, 1) &&
+        no("{\"a\":}", ErrorKind::UnexpectedCharacter, 5) && no("[1}", ErrorKind::ExpectedCommaOrEnd, 2) &&
+        no("{\"a\":1]", ErrorKind::ExpectedCommaOrEnd, 6) && no("}", ErrorKind::UnexpectedCharacter, 0) &&
+        no("[:]", ErrorKind::UnexpectedCharacter, 1) && no("{\"a\"", ErrorKind::UnexpectedEnd, 4) &&
+        no("{\"a\":", ErrorKind::UnexpectedEnd, 5) && no("[", ErrorKind::UnexpectedEnd, 1)
+}
+
+fn test_trailing_commas_rejected_by_default() -> bool {
+    return no("[1,]", ErrorKind::TrailingComma, 3) && no("{\"a\":1,}", ErrorKind::TrailingComma, 7) &&
+        no("[[1,],2]", ErrorKind::TrailingComma, 4) && no("[1, ]", ErrorKind::TrailingComma, 4)
+}
+
+fn test_error_line_and_column() -> bool {
+    let text = std::bytes_from_str("{\n  \"a\": 1,\r\n  \"é€\": [1, 2,\n    tru]\n}")
+    match jasper::parse(&text) {
+        Ok(doc) => { return false }
+        Err(e) => {
+            return check(ek(e.kind) == 4, "kind") && check(e.line == 4, "line") && check(e.column == 5, "column") &&
+                check(e.offset == 35, "offset")
+        }
+    }
+}
+
+// The column counts characters, not bytes; a lone CR ends a line.
+fn test_error_column_counts_characters() -> bool {
+    let text = std::bytes_from_str("[\"é€😀\", x]")
+    let cr = std::bytes_from_str("[1,\r2,\r\n3,\n\rx]")
+    var ok = true
+    match jasper::parse(&text) {
+        Ok(doc) => { ok = false }
+        Err(e) => { ok = check(e.line == 1 && e.column == 9 && e.offset == 14, "column after multi-byte characters") && ok }
+    }
+    match jasper::parse(&cr) {
+        Ok(doc) => { ok = false }
+        Err(e) => { ok = check(e.line == 5 && e.column == 1 && e.offset == 12, "line after CR, CRLF, LF, CR") && ok }
+    }
+    return ok
+}
+
+fn test_error_at_end_of_input_position() -> bool {
+    let text = std::bytes_from_str("[1,\n2")
+    match jasper::parse(&text) {
+        Ok(doc) => { return false }
+        Err(e) => { return ek(e.kind) == 1 && e.offset == 5 && e.line == 2 && e.column == 2 }
+    }
+}
+
+fn test_append_error_text() -> bool {
+    let text = std::bytes_from_str("[1,\n 2,\n ]")
+    var msg = std::bytes_from_str("config.json: ")
+    match jasper::parse(&text) {
+        Ok(doc) => { return false }
+        Err(e) => { jasper::append_error(&mut msg, e) }
+    }
+    return exact(&msg, "config.json: line 3, column 2: trailing comma")
+}
+
+fn test_append_error_has_text_for_every_kind() -> bool {
+    var ok = true
+    for code in 1..20 {
+        var kind = ErrorKind::UnexpectedEnd
+        if code == 2 { kind = ErrorKind::UnexpectedCharacter }
+        if code == 3 { kind = ErrorKind::TrailingCharacters }
+        if code == 4 { kind = ErrorKind::InvalidLiteral }
+        if code == 5 { kind = ErrorKind::InvalidNumber }
+        if code == 6 { kind = ErrorKind::NumberOutOfRange }
+        if code == 7 { kind = ErrorKind::UnterminatedString }
+        if code == 8 { kind = ErrorKind::ControlCharacter }
+        if code == 9 { kind = ErrorKind::InvalidEscape }
+        if code == 10 { kind = ErrorKind::LoneSurrogate }
+        if code == 11 { kind = ErrorKind::InvalidUtf8 }
+        if code == 12 { kind = ErrorKind::ExpectedKey }
+        if code == 13 { kind = ErrorKind::ExpectedColon }
+        if code == 14 { kind = ErrorKind::ExpectedCommaOrEnd }
+        if code == 15 { kind = ErrorKind::TrailingComma }
+        if code == 16 { kind = ErrorKind::UnterminatedComment }
+        if code == 17 { kind = ErrorKind::DuplicateKey }
+        if code == 18 { kind = ErrorKind::TooDeep }
+        if code == 19 { kind = ErrorKind::TooManyNodes }
+        var msg: bytes = seq_new()
+        jasper::append_error(&mut msg, ParseError { kind: kind, offset: 0, line: 12, column: 3 })
+        ok = ek(kind) == code && std::bytes_starts_with_str(&msg, "line 12, column 3: ") && len(msg) > 24 && ok
+    }
+    return ok
+}
+
+// ---------------------------------------------------------------------------
+// Arrays and objects
+// ---------------------------------------------------------------------------
+
+fn test_array_access() -> bool {
+    let doc = load("[10, [20, 30], []]")
+    let inner = jasper::array_at(&doc, 0, 1)
+    return jasper::array_len(&doc, 0) == 3 && i64_is(&doc, jasper::array_at(&doc, 0, 0), 10) &&
+        jasper::array_len(&doc, inner) == 2 && i64_is(&doc, jasper::array_at(&doc, inner, 1), 30) &&
+        jasper::array_len(&doc, jasper::array_at(&doc, 0, 2)) == 0 &&
+        jasper::array_at(&doc, 0, 3) == -1 && jasper::array_at(&doc, 0, -1) == -1 &&
+        jasper::array_at(&doc, jasper::array_at(&doc, 0, 2), 0) == -1
+}
+
+fn test_object_access() -> bool {
+    let doc = load("{'one': 1, 'two': [2], '': 3, 'four': {}}")
+    var out: bytes = seq_new()
+    return jasper::object_len(&doc, 0) == 4 && key_is(&doc, 0, 0, "one") && key_is(&doc, 0, 1, "two") &&
+        key_is(&doc, 0, 2, "") && key_is(&doc, 0, 3, "four") &&
+        i64_is(&doc, jasper::object_value_at(&doc, 0, 0), 1) && i64_is(&doc, jasper::get(&doc, 0, ""), 3) &&
+        jasper::get(&doc, 0, "two") == jasper::object_value_at(&doc, 0, 1) &&
+        jasper::get(&doc, 0, "three") == -1 && jasper::get(&doc, 0, "on") == -1 && jasper::get(&doc, 0, "one ") == -1 &&
+        jasper::object_value_at(&doc, 0, 4) == -1 && jasper::object_value_at(&doc, 0, -1) == -1 &&
+        !jasper::object_key_at(&doc, 0, 4, &mut out) && !jasper::object_key_at(&doc, 0, -1, &mut out) &&
+        jasper::object_len(&doc, jasper::get(&doc, 0, "four")) == 0 && jasper::get(&doc, jasper::get(&doc, 0, "four"), "x") == -1
+}
+
+fn test_keys_are_decoded() -> bool {
+    let text = std::bytes_from_str("{\"\\u0061\\n\": 1, \"a\\u0000b\": 2, \"\\ud83d\\ude00\": 3}")
+    let doc = load_bytes(&text)
+    let nul = hex("610062")
+    return i64_is(&doc, jasper::get(&doc, 0, "a\n"), 1) && i64_is(&doc, jasper::get_bytes(&doc, 0, &nul), 2) &&
+        i64_is(&doc, jasper::get(&doc, 0, "😀"), 3) && jasper::get(&doc, 0, "a") == -1 &&
+        i64_is(&doc, jasper::get(&doc, 0, "a\0b"), 2)
+}
+
+fn test_get_bytes() -> bool {
+    let doc = load("{'alpha': 1, 'beta': 2}")
+    let key = std::bytes_from_str("xxbetaxx")
+    return i64_is(&doc, jasper::get_bytes(&doc, 0, key[2:6]), 2) && jasper::get_bytes(&doc, 0, key[2:5]) == -1 &&
+        jasper::get_bytes(&doc, 1, key[2:6]) == -1
+}
+
+fn test_duplicate_keys_keep_last_by_default() -> bool {
+    let doc = load("{'a': 1, 'b': 2, 'a': 3, 'c': 4, 'b': [5]}")
+    return jasper::object_len(&doc, 0) == 3 && is_json(&doc, 0, "{'a':3,'b':[5],'c':4}") &&
+        i64_is(&doc, jasper::get(&doc, 0, "a"), 3)
+}
+
+fn test_duplicate_keys_keep_first() -> bool {
+    var o = jasper::parse_options()
+    o.duplicate_keys = Duplicates::KeepFirst
+    let text = q("{'a': 1, 'b': 2, 'a': 3, 'c': 4, 'b': [5]}")
+    let doc = load_with(&text, &o)
+    return is_json(&doc, 0, "{'a':1,'b':2,'c':4}")
+}
+
+fn test_duplicate_keys_rejected_on_request() -> bool {
+    var o = jasper::parse_options()
+    o.duplicate_keys = Duplicates::Reject
+    let text = q("{'a': 1, 'b': 2, 'a': 3}")
+    let nested = q("[{'x': {'k': 1, 'j': 2,\n 'k': 3}}]")
+    let escaped = std::bytes_from_str("{\"a\": 1, \"\\u0061\": 2}")
+    let fine = q("{'a': {'a': 1}, 'b': {'a': 2}, 'c': [{'a': 3}, {'a': 4}]}")
+    var ok = no_with(&text, &o, ErrorKind::DuplicateKey, 17) && no_with(&nested, &o, ErrorKind::DuplicateKey, 25) &&
+        no_with(&escaped, &o, ErrorKind::DuplicateKey, 9)
+    match jasper::parse_with(&nested, &o) {
+        Ok(doc) => { ok = false }
+        Err(e) => { ok = check(e.line == 2 && e.column == 2, "duplicate key position") && ok }
+    }
+    let doc = load_with(&fine, &o)
+    return ok && jasper::object_len(&doc, 0) == 3
+}
+
+fn test_escaped_duplicate_key_is_a_duplicate() -> bool {
+    let text = std::bytes_from_str("{\"a\": 1, \"\\u0061\": 2}")
+    let doc = load_bytes(&text)
+    return jasper::object_len(&doc, 0) == 1 && i64_is(&doc, jasper::get(&doc, 0, "a"), 2)
+}
+
+// An object big enough to have a hash index: 40 distinct keys, each written
+// three times.
+fn big_duplicates() -> bytes {
+    var text = std::bytes_from_str("{")
+    for round in 0..3 {
+        for i in 0..40 {
+            if round > 0 || i > 0 {
+                push(text, ',')
+            }
+            std::append_str(&mut text, "\"key")
+            std::append_i64_decimal(&mut text, i as i64)
+            std::append_str(&mut text, "\":")
+            std::append_i64_decimal(&mut text, (round * 100 + i) as i64)
+        }
+    }
+    push(text, '}')
+    return text
+}
+
+fn test_duplicate_keys_in_a_large_object() -> bool {
+    let text = big_duplicates()
+    let last = load_bytes(&text)
+    var o = jasper::parse_options()
+    o.duplicate_keys = Duplicates::KeepFirst
+    let first = load_with(&text, &o)
+    o.duplicate_keys = Duplicates::Reject
+    var ok = jasper::object_len(&last, 0) == 40 && jasper::object_len(&first, 0) == 40
+    ok = i64_is(&last, jasper::get(&last, 0, "key0"), 200) && i64_is(&last, jasper::get(&last, 0, "key39"), 239) && ok
+    ok = i64_is(&first, jasper::get(&first, 0, "key0"), 0) && i64_is(&first, jasper::get(&first, 0, "key39"), 39) && ok
+    ok = key_is(&last, 0, 0, "key0") && key_is(&last, 0, 39, "key39") && key_is(&first, 0, 17, "key17") && ok
+    ok = jasper::get(&last, 0, "key40") == -1 && ok
+    // The 41st member repeats the first key; its key starts at byte 351.
+    let at = std::bytes_find_str(&text, ",\"key0\":100", 0) + 1
+    return no_with(&text, &o, ErrorKind::DuplicateKey, at) && ok
+}
+
+fn thousand_members() -> bytes {
+    var text = std::bytes_from_str("{")
+    for i in 0..1000 {
+        if i > 0 {
+            push(text, ',')
+        }
+        std::append_str(&mut text, "\"member-")
+        std::append_i64_decimal(&mut text, (i * 7919 % 1000) as i64)
+        std::append_str(&mut text, "\":")
+        std::append_i64_decimal(&mut text, i as i64)
+    }
+    push(text, '}')
+    return text
+}
+
+fn test_large_object_lookup() -> bool {
+    let text = thousand_members()
+    let doc = load_bytes(&text)
+    var ok = jasper::object_len(&doc, 0) == 1000
+    var key: bytes = seq_new()
+    for i in 0..1000 {
+        key = std::bytes_from_str("member-")
+        std::append_i64_decimal(&mut key, (i * 7919 % 1000) as i64)
+        ok = i64_is(&doc, jasper::get_bytes(&doc, 0, &key), i as i64) && ok
+    }
+    return ok && jasper::get(&doc, 0, "member-1000") == -1 && jasper::get(&doc, 0, "member-") == -1 &&
+        jasper::get(&doc, 0, "") == -1 && i64_is(&doc, jasper::get(&doc, 0, "member-0"), 0) && yes_bytes(&text)
+}
+
+fn test_objects_at_the_index_threshold() -> bool {
+    var ok = true
+    for size in 7..12 {
+        var text = std::bytes_from_str("{")
+        for i in 0..size {
+            if i > 0 {
+                push(text, ',')
+            }
+            std::append_str(&mut text, "\"k")
+            std::append_i64_decimal(&mut text, i as i64)
+            std::append_str(&mut text, "\":")
+            std::append_i64_decimal(&mut text, i as i64)
+        }
+        std::append_str(&mut text, ",\"k0\":-1}")
+        let doc = load_bytes(&text)
+        ok = jasper::object_len(&doc, 0) == size && i64_is(&doc, jasper::get(&doc, 0, "k0"), -1) && ok
+        ok = i64_is(&doc, jasper::get(&doc, 0, "k6"), 6) && jasper::get(&doc, 0, "k12") == -1 && ok
+    }
+    return ok
+}
+
+fn test_repeated_keys_across_objects() -> bool {
+    var text = std::bytes_from_str("[")
+    for i in 0..500 {
+        if i > 0 {
+            push(text, ',')
+        }
+        std::append_str(&mut text, "{\"id\":")
+        std::append_i64_decimal(&mut text, i as i64)
+        std::append_str(&mut text, ",\"name\":\"n\",\"tags\":[]}")
+    }
+    push(text, ']')
+    let doc = load_bytes(&text)
+    var ok = jasper::array_len(&doc, 0) == 500
+    for i in 0..500 {
+        let rec = jasper::array_at(&doc, 0, i)
+        ok = i64_is(&doc, jasper::get(&doc, rec, "id"), i as i64) && jasper::string_eq(&doc, jasper::get(&doc, rec, "name"), "n") && ok
+    }
+    // The three keys are stored once the cache is on, not 500 times.
+    return ok && check(jasper::memory_used(&doc) < 60000, "keys are not shared") && yes_bytes(&text)
+}
+
+// ---------------------------------------------------------------------------
+// Limits and options
+// ---------------------------------------------------------------------------
+
+fn test_default_depth_limit() -> bool {
+    let fits = nested_arrays(512)
+    var over = repeated("[", 513)
+    let doc = load_bytes(&fits)
+    var objects = repeated("{\"a\":", 513)
+    return kind_is(&doc, 0, Kind::Array) && jasper::node_count(&doc) == 512 &&
+        no_bytes(&over, ErrorKind::TooDeep, 512) && no_bytes(&objects, ErrorKind::TooDeep, 2560)
+}
+
+fn test_max_depth_option() -> bool {
+    var o = jasper::parse_options()
+    o.max_depth = 3
+    let fits = q("[[[1]], {'a': {'b': 2}}]")
+    let over = q("[[[[1]]]]")
+    let mixed = q("{'a': [{'b': [1]}]}")
+    let doc = load_with(&fits, &o)
+    var ok = jasper::node_count(&doc) == 7 && no_with(&over, &o, ErrorKind::TooDeep, 3) &&
+        no_with(&mixed, &o, ErrorKind::TooDeep, 13)
+    o.max_depth = 0
+    let scalar = q("'x'")
+    let empty = q("[]")
+    let sdoc = load_with(&scalar, &o)
+    ok = string_is(&sdoc, 0, "x") && no_with(&empty, &o, ErrorKind::TooDeep, 0) && ok
+    o.max_depth = -5
+    return no_with(&empty, &o, ErrorKind::TooDeep, 0) && ok
+}
+
+// Nothing recurses: a document 100000 levels deep parses, serializes,
+// compares and copies.
+fn test_very_deep_document() -> bool {
+    var o = jasper::parse_options()
+    o.max_depth = 200000
+    let text = nested_arrays(100000)
+    let doc = load_with(&text, &o)
+    let back = compact(&doc, 0)
+    var dup = jasper::new_document()
+    var ok = jasper::node_count(&doc) == 100000 && std::bytes_eq(&back, &text)
+    ok = jasper::copy(&mut dup, 0, &doc, 0) && jasper::equal(&doc, 0, &dup, 0) && ok
+    var objects = repeated("{\"k\":", 50000)
+    std::append_str(&mut objects, "null")
+    for i in 0..50000 {
+        push(objects, '}')
+    }
+    let odoc = load_with(&objects, &o)
+    let oback = compact(&odoc, 0)
+    return ok && std::bytes_eq(&oback, &objects) && walk(&text, &o) == 200000
+}
+
+fn test_max_nodes_option() -> bool {
+    var o = jasper::parse_options()
+    o.max_nodes = 4
+    let fits = q("[1, 2, 3]")
+    let over = q("[1, 2, 3, 4]")
+    let nested = q("[[], {}, [1]]")
+    let doc = load_with(&fits, &o)
+    var ok = jasper::node_count(&doc) == 4 && no_with(&over, &o, ErrorKind::TooManyNodes, 10) &&
+        no_with(&nested, &o, ErrorKind::TooManyNodes, 10)
+    o.max_nodes = 0
+    let one = q("1")
+    return no_with(&one, &o, ErrorKind::TooManyNodes, 0) && ok
+}
+
+fn test_comments_on_request() -> bool {
+    var o = jasper::parse_options()
+    o.allow_comments = true
+    let text = q("// leading\n/* block */ { // after brace\n 'a' /* before colon */ : /* after colon */ [1, /* in\n array */ 2] // end of line\n , 'b': '/* not a comment */ // nor this'\n} // trailing\n/* last */")
+    let doc = load_with(&text, &o)
+    let eof = q("1 // no newline at the end")
+    let edoc = load_with(&eof, &o)
+    let stars = q("/***/ 2 /* * / ** */")
+    let sdoc = load_with(&stars, &o)
+    let cr = q("// ends at CR\r3")
+    let cdoc = load_with(&cr, &o)
+    return is_json(&doc, 0, "{'a':[1,2],'b':'/* not a comment */ // nor this'}") && i64_is(&edoc, 0, 1) &&
+        i64_is(&sdoc, 0, 2) && i64_is(&cdoc, 0, 3) && walk(&text, &o) == 9
+}
+
+fn test_comment_errors() -> bool {
+    var o = jasper::parse_options()
+    o.allow_comments = true
+    let open = q("[1, /* never closed")
+    let open2 = q("/*/")
+    let slash = q("[1, / 2]")
+    let lone = q("/")
+    let only = q("// nothing else")
+    let nested = q("/* a /* b */ c */ 1")
+    let bad_utf8 = hex("2f2fff0a31")
+    let bad_block = hex("2f2a80")
+    let hash = q("# not a comment\n1")
+    return no_with(&open, &o, ErrorKind::UnterminatedComment, 4) && no_with(&open2, &o, ErrorKind::UnterminatedComment, 0) &&
+        no_with(&slash, &o, ErrorKind::UnexpectedCharacter, 4) && no_with(&lone, &o, ErrorKind::UnexpectedCharacter, 0) &&
+        no_with(&only, &o, ErrorKind::UnexpectedEnd, 15) && no_with(&nested, &o, ErrorKind::UnexpectedCharacter, 13) &&
+        no_with(&bad_utf8, &o, ErrorKind::InvalidUtf8, 2) && no_with(&bad_block, &o, ErrorKind::InvalidUtf8, 2) &&
+        no_with(&hash, &o, ErrorKind::UnexpectedCharacter, 0)
+}
+
+fn test_comments_rejected_by_default() -> bool {
+    return no("[1] // x", ErrorKind::TrailingCharacters, 4) && no("/* x */ 1", ErrorKind::UnexpectedCharacter, 0) &&
+        no("[1, /* x */ 2]", ErrorKind::UnexpectedCharacter, 4)
+}
+
+fn test_trailing_commas_on_request() -> bool {
+    var o = jasper::parse_options()
+    o.allow_trailing_commas = true
+    let text = q("{'a': [1, 2, ], 'b': {'c': [], }, 'd': [[1,],], }")
+    let doc = load_with(&text, &o)
+    let lone = q("[,]")
+    let double = q("[1,,]")
+    let object = q("{,}")
+    let object2 = q("{'a':1,,}")
+    let top = q("1,")
+    let lead = q("[,1]")
+    return is_json(&doc, 0, "{'a':[1,2],'b':{'c':[]},'d':[[1]]}") &&
+        no_with(&lone, &o, ErrorKind::UnexpectedCharacter, 1) && no_with(&double, &o, ErrorKind::UnexpectedCharacter, 3) &&
+        no_with(&object, &o, ErrorKind::ExpectedKey, 1) && no_with(&object2, &o, ErrorKind::ExpectedKey, 7) &&
+        no_with(&top, &o, ErrorKind::TrailingCharacters, 1) && no_with(&lead, &o, ErrorKind::UnexpectedCharacter, 1)
+}
+
+fn test_bom_on_request() -> bool {
+    var o = jasper::parse_options()
+    o.allow_bom = true
+    let text = hex("efbbbf5b315d")
+    let only = hex("efbbbf")
+    let twice = hex("efbbbfefbbbf31")
+    let inside = hex("5befbbbf315d")
+    let doc = load_with(&text, &o)
+    return is_json(&doc, 0, "[1]") && no_bytes(&text, ErrorKind::UnexpectedCharacter, 0) &&
+        no_with(&only, &o, ErrorKind::UnexpectedEnd, 3) && no_with(&twice, &o, ErrorKind::UnexpectedCharacter, 3) &&
+        no_with(&inside, &o, ErrorKind::UnexpectedCharacter, 1)
+}
+
+fn test_error_position_after_bom() -> bool {
+    var o = jasper::parse_options()
+    o.allow_bom = true
+    let text = hex("efbbbf5b782c")
+    match jasper::parse_with(&text, &o) {
+        Ok(doc) => { return false }
+        Err(e) => { return e.offset == 4 && e.line == 1 && e.column == 3 }
+    }
+}
+
+fn test_all_relaxations_together() -> bool {
+    let o = relaxed()
+    var text = hex("efbbbf")
+    std::append_str(&mut text, "// config\n{\"a\": [1, 2,], /* x */ \"s\": \"\\udc00\",}")
+    let doc = load_with(&text, &o)
+    return is_json(&doc, 0, "{'a':[1,2],'s':'\xef\xbf\xbd'}")
+}
+
+// ---------------------------------------------------------------------------
+// JSON Pointer (RFC 6901) and paths
+// ---------------------------------------------------------------------------
+
+// The example document of RFC 6901 section 5.
+fn rfc6901_document() -> Document {
+    let text = std::bytes_from_str("{\n  \"foo\": [\"bar\", \"baz\"],\n  \"\": 0,\n  \"a/b\": 1,\n  \"c%d\": 2,\n  \"e^f\": 3,\n  \"g|h\": 4,\n  \"i\\\\j\": 5,\n  \"k\\\"l\": 6,\n  \" \": 7,\n  \"m~n\": 8\n}")
+    return load_bytes(&text)
+}
+
+// RFC 6901 section 5: "" is the whole document.
+fn test_rfc6901_whole_document() -> bool {
+    let doc = rfc6901_document()
+    return jasper::pointer(&doc, "") == 0 && jasper::object_len(&doc, 0) == 10
+}
+
+// RFC 6901 section 5: "/foo" is ["bar", "baz"] and "/foo/0" is "bar".
+fn test_rfc6901_foo() -> bool {
+    let doc = rfc6901_document()
+    return is_json(&doc, jasper::pointer(&doc, "/foo"), "['bar','baz']") &&
+        string_is(&doc, jasper::pointer(&doc, "/foo/0"), "bar") &&
+        string_is(&doc, jasper::pointer(&doc, "/foo/1"), "baz")
+}
+
+// RFC 6901 section 5: "/" is 0 (the member whose key is empty).
+fn test_rfc6901_empty_key() -> bool {
+    let doc = rfc6901_document()
+    return i64_is(&doc, jasper::pointer(&doc, "/"), 0)
+}
+
+// RFC 6901 section 5: "/a~1b" is 1 and "/m~0n" is 8.
+fn test_rfc6901_escapes() -> bool {
+    let doc = rfc6901_document()
+    return i64_is(&doc, jasper::pointer(&doc, "/a~1b"), 1) && i64_is(&doc, jasper::pointer(&doc, "/m~0n"), 8) &&
+        jasper::pointer(&doc, "/a/b") == -1 && jasper::pointer(&doc, "/m~n") == -1
+}
+
+// RFC 6901 section 5: "/c%d" 2, "/e^f" 3, "/g|h" 4, "/i\\j" 5, "/k\"l" 6,
+// "/ " 7.
+fn test_rfc6901_unescaped_characters() -> bool {
+    let doc = rfc6901_document()
+    return i64_is(&doc, jasper::pointer(&doc, "/c%d"), 2) && i64_is(&doc, jasper::pointer(&doc, "/e^f"), 3) &&
+        i64_is(&doc, jasper::pointer(&doc, "/g|h"), 4) && i64_is(&doc, jasper::pointer(&doc, "/i\\j"), 5) &&
+        i64_is(&doc, jasper::pointer(&doc, "/k\"l"), 6) && i64_is(&doc, jasper::pointer(&doc, "/ "), 7)
+}
+
+// RFC 6901 section 4: "~01" is "~1", not "/": ~1 is replaced before ~0.
+fn test_pointer_escape_order() -> bool {
+    let doc = load("{'~1': 'tilde-one', '/': 'slash', '~': 't', '~0': 'tilde-zero', '~~': 'tt', 'a/b~c': 1}")
+    return string_is(&doc, jasper::pointer(&doc, "/~01"), "tilde-one") && string_is(&doc, jasper::pointer(&doc, "/~1"), "slash") &&
+        string_is(&doc, jasper::pointer(&doc, "/~0"), "t") && string_is(&doc, jasper::pointer(&doc, "/~00"), "tilde-zero") &&
+        string_is(&doc, jasper::pointer(&doc, "/~0~0"), "tt") && i64_is(&doc, jasper::pointer(&doc, "/a~1b~0c"), 1)
+}
+
+fn test_pointer_malformed() -> bool {
+    let doc = load("{'a': [1, 2], '~': 3, 'b': {'': {'': 4}}}")
+    return jasper::pointer(&doc, "a") == -1 && jasper::pointer(&doc, "a/0") == -1 && jasper::pointer(&doc, "/~") == -1 &&
+        jasper::pointer(&doc, "/~2") == -1 && jasper::pointer(&doc, "/a~") == -1 && jasper::pointer(&doc, "#/a") == -1 &&
+        jasper::pointer(&doc, " /a") == -1 && i64_is(&doc, jasper::pointer(&doc, "/b//"), 4) &&
+        jasper::pointer(&doc, "/b///") == -1
+}
+
+// RFC 6901 section 4: an array index is 0 or digits without a leading zero;
+// "-" names the element after the last, which does not exist.
+fn test_pointer_array_indices() -> bool {
+    let doc = load("{'a': [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20], '0': 'zero', '01': 'key'}")
+    return i64_is(&doc, jasper::pointer(&doc, "/a/0"), 10) && i64_is(&doc, jasper::pointer(&doc, "/a/10"), 20) &&
+        jasper::pointer(&doc, "/a/11") == -1 && jasper::pointer(&doc, "/a/01") == -1 && jasper::pointer(&doc, "/a/00") == -1 &&
+        jasper::pointer(&doc, "/a/-") == -1 && jasper::pointer(&doc, "/a/-1") == -1 && jasper::pointer(&doc, "/a/+1") == -1 &&
+        jasper::pointer(&doc, "/a/") == -1 && jasper::pointer(&doc, "/a/1x") == -1 && jasper::pointer(&doc, "/a/ 1") == -1 &&
+        jasper::pointer(&doc, "/a/99999999999999999999") == -1 && jasper::pointer(&doc, "/a/4294967296") == -1 &&
+        jasper::pointer(&doc, "/a/1.0") == -1 && jasper::pointer(&doc, "/a/0/0") == -1 &&
+        string_is(&doc, jasper::pointer(&doc, "/0"), "zero") && string_is(&doc, jasper::pointer(&doc, "/01"), "key")
+}
+
+fn test_pointer_through_scalars() -> bool {
+    let doc = load("{'s': 'text', 'n': 1, 'z': null, 't': true}")
+    return jasper::pointer(&doc, "/s/0") == -1 && jasper::pointer(&doc, "/n/x") == -1 && jasper::pointer(&doc, "/z/") == -1 &&
+        jasper::pointer(&doc, "/t/t") == -1 && jasper::pointer(&doc, "/missing") == -1 && jasper::pointer(&doc, "/s") == 1
+}
+
+fn test_pointer_from() -> bool {
+    let doc = load("{'a': {'b': [5, {'c': 6}]}}")
+    let a = jasper::get(&doc, 0, "a")
+    let ptr = std::bytes_from_str("xx/b/1/cxx")
+    let empty: bytes = seq_new()
+    return i64_is(&doc, jasper::pointer_from(&doc, a, ptr[2:8]), 6) && jasper::pointer_from(&doc, a, &empty) == a &&
+        jasper::pointer_from(&doc, a, ptr[2:4]) == jasper::get(&doc, a, "b") && jasper::pointer_from(&doc, 0, ptr[2:8]) == -1 &&
+        jasper::pointer_from(&doc, -1, &empty) == -1 && jasper::pointer_from(&doc, 99, &empty) == -1
+}
+
+fn test_pointer_push() -> bool {
+    var ptr: bytes = seq_new()
+    let a = std::bytes_from_str("a/b")
+    let b = std::bytes_from_str("m~n")
+    let c = std::bytes_from_str("")
+    let d = std::bytes_from_str("~1/~0")
+    jasper::pointer_push(&mut ptr, &a)
+    jasper::pointer_push(&mut ptr, &b)
+    jasper::pointer_push(&mut ptr, &c)
+    jasper::pointer_push(&mut ptr, &d)
+    var doc = jasper::new_document()
+    let done = jasper::set_object(&mut doc, 0)
+    let l1 = jasper::object_member(&mut doc, 0, &a)
+    let d1 = jasper::set_object(&mut doc, l1)
+    let l2 = jasper::object_member(&mut doc, l1, &b)
+    let d2 = jasper::set_object(&mut doc, l2)
+    let l3 = jasper::object_member(&mut doc, l2, &c)
+    let d3 = jasper::set_object(&mut doc, l3)
+    let l4 = jasper::object_member(&mut doc, l3, &d)
+    let d4 = jasper::set_i64(&mut doc, l4, 42)
+    return exact(&ptr, "/a~1b/m~0n//~01~1~00") && jasper::pointer_from(&doc, 0, &ptr) == l4 && i64_is(&doc, l4, 42)
+}
+
+fn test_get_path() -> bool {
+    let doc = load("{'a': {'b': [10, 20, {'c': 'deep'}]}, 'list': [[1, 2], [3, [4, 5]]], 'x y': 1}")
+    return string_is(&doc, jasper::get_path(&doc, "a.b[2].c"), "deep") && i64_is(&doc, jasper::get_path(&doc, "a.b[0]"), 10) &&
+        i64_is(&doc, jasper::get_path(&doc, "list[1][1][0]"), 4) && jasper::get_path(&doc, "") == 0 &&
+        jasper::get_path(&doc, "a") == jasper::get(&doc, 0, "a") && i64_is(&doc, jasper::get_path(&doc, "x y"), 1) &&
+        jasper::get_path(&doc, "a.b[3]") == -1 && jasper::get_path(&doc, "a.c") == -1 && jasper::get_path(&doc, "a.b.c") == -1 &&
+        jasper::get_path(&doc, "list[0].x") == -1 && jasper::get_path(&doc, "a[0]") == -1
+}
+
+fn test_get_path_on_an_array_root() -> bool {
+    let doc = load("[[1, 2], {'k': [3]}]")
+    return i64_is(&doc, jasper::get_path(&doc, "[0][1]"), 2) && i64_is(&doc, jasper::get_path(&doc, "[1].k[0]"), 3) &&
+        jasper::get_path(&doc, "[2]") == -1 && jasper::get_path(&doc, "k") == -1
+}
+
+fn test_get_path_malformed() -> bool {
+    let doc = load("{'a': {'b': [1, 2]}, '': 5}")
+    return jasper::get_path(&doc, ".a") == -1 && jasper::get_path(&doc, "a.") == -1 && jasper::get_path(&doc, "a..b") == -1 &&
+        jasper::get_path(&doc, "a.b[") == -1 && jasper::get_path(&doc, "a.b[]") == -1 && jasper::get_path(&doc, "a.b[x]") == -1 &&
+        jasper::get_path(&doc, "a.b[-1]") == -1 && jasper::get_path(&doc, "a.b[0]x") == -1 && jasper::get_path(&doc, "a.[0]") == -1 &&
+        jasper::get_path(&doc, "a.b[0") == -1 && jasper::get_path(&doc, "a.b[99999999999]") == -1 &&
+        jasper::get_path(&doc, "a.b[1 ]") == -1 && jasper::get_path(&doc, ".") == -1 && jasper::get_path(&doc, "a.b]") == -1 &&
+        i64_is(&doc, jasper::get_path(&doc, "a.b[01]"), 2)
+}
+
+fn test_get_path_from() -> bool {
+    let doc = load("{'servers': [{'host': 'a', 'ports': [80, 443]}, {'host': 'b', 'ports': []}]}")
+    let first = jasper::get_path(&doc, "servers[0]")
+    let second = jasper::get_path(&doc, "servers[1]")
+    return i64_is(&doc, jasper::get_path_from(&doc, first, "ports[1]"), 443) &&
+        string_is(&doc, jasper::get_path_from(&doc, second, "host"), "b") &&
+        jasper::get_path_from(&doc, second, "ports[0]") == -1 && jasper::get_path_from(&doc, first, "") == first &&
+        jasper::get_path_from(&doc, -1, "host") == -1
+}
+
+fn test_readers_with_defaults() -> bool {
+    let doc = load("{'server': {'port': 8080, 'ratio': 0.5, 'tls': true, 'name': 'main', 'count': 3}}")
+    var out: bytes = seq_new()
+    let server = jasper::get(&doc, 0, "server")
+    var ok = jasper::i64_or(&doc, 0, "server.port", 1) == 8080 && jasper::i64_or(&doc, 0, "server.missing", 1) == 1
+    ok = jasper::i64_or(&doc, 0, "server.name", -7) == -7 && jasper::i64_or(&doc, 0, "server.ratio", -7) == -7 && ok
+    ok = jasper::i64_or(&doc, server, "port", 1) == 8080 && jasper::i64_or(&doc, -1, "port", 9) == 9 && ok
+    ok = jasper::f64_or(&doc, 0, "server.ratio", 1.0) == 0.5 && jasper::f64_or(&doc, 0, "server.count", 1.0) == 3.0 && ok
+    ok = jasper::f64_or(&doc, 0, "server.tls", 1.5) == 1.5 && jasper::f64_or(&doc, 0, "nope", 2.5) == 2.5 && ok
+    ok = jasper::bool_or(&doc, 0, "server.tls", false) && jasper::bool_or(&doc, 0, "server.off", true) && ok
+    ok = !jasper::bool_or(&doc, 0, "server.port", false) && ok
+    ok = jasper::string_or(&doc, 0, "server.name", "none", &mut out) && ok
+    push(out, ',')
+    ok = !jasper::string_or(&doc, 0, "server.host", "localhost", &mut out) && ok
+    push(out, ',')
+    ok = !jasper::string_or(&doc, 0, "server.port", "", &mut out) && ok
+    return ok && exact(&out, "main,localhost,")
+}
+
+// ---------------------------------------------------------------------------
+// Building
+// ---------------------------------------------------------------------------
+
+fn test_new_document_is_null() -> bool {
+    let doc = jasper::new_document()
+    return jasper::is_null(&doc, 0) && jasper::node_count(&doc) == 1 && is_json(&doc, 0, "null")
+}
+
+fn test_set_root_to_each_kind() -> bool {
+    var doc = jasper::new_document()
+    var ok = jasper::set_bool(&mut doc, 0, true) && is_json(&doc, 0, "true")
+    ok = jasper::set_bool(&mut doc, 0, false) && is_json(&doc, 0, "false") && ok
+    ok = jasper::set_i64(&mut doc, 0, -42) && is_json(&doc, 0, "-42") && ok
+    ok = jasper::set_f64(&mut doc, 0, 2.5) && is_json(&doc, 0, "2.5") && ok
+    ok = jasper::set_str(&mut doc, 0, "hi") && is_json(&doc, 0, "'hi'") && ok
+    ok = jasper::set_array(&mut doc, 0) && is_json(&doc, 0, "[]") && ok
+    ok = jasper::set_object(&mut doc, 0) && is_json(&doc, 0, "{}") && ok
+    ok = jasper::set_null(&mut doc, 0) && is_json(&doc, 0, "null") && ok
+    return ok && jasper::node_count(&doc) == 1
+}
+
+fn test_set_on_a_missing_node() -> bool {
+    var doc = jasper::new_document()
+    let bad = std::bytes_from_str("x")
+    return !jasper::set_null(&mut doc, 1) && !jasper::set_bool(&mut doc, -1, true) && !jasper::set_i64(&mut doc, 5, 1) &&
+        !jasper::set_f64(&mut doc, 1, 1.0) && !jasper::set_str(&mut doc, 1, "x") && !jasper::set_string(&mut doc, 1, &bad) &&
+        !jasper::set_array(&mut doc, 1) && !jasper::set_object(&mut doc, -1) && jasper::is_null(&doc, 0)
+}
+
+fn test_set_i64_extremes() -> bool {
+    var doc = jasper::new_document()
+    let done = jasper::set_array(&mut doc, 0)
+    let max: i64 = 9223372036854775807
+    let values: [i64; 13] = [0, 1, -1, 2147483647, 2147483648, -2147483648, -2147483649, 4294967295, 4294967296, -4294967296, max, -max, -max - 1]
+    var ok = true
+    for v in values {
+        let id = jasper::array_push_i64(&mut doc, 0, v)
+        ok = i64_is(&doc, id, v) && ok
+    }
+    return ok && is_json(&doc, 0, "[0,1,-1,2147483647,2147483648,-2147483648,-2147483649,4294967295,4294967296,-4294967296,9223372036854775807,-9223372036854775807,-9223372036854775808]") && survives(&doc, &jasper::compact_options())
+}
+
+fn test_set_string_checks_utf8() -> bool {
+    var doc = jasper::new_document()
+    let good = hex("68c3a9")
+    let bad = hex("68ff")
+    let half = hex("e282")
+    let done = jasper::set_i64(&mut doc, 0, 7)
+    return !jasper::set_string(&mut doc, 0, &bad) && !jasper::set_string(&mut doc, 0, &half) && i64_is(&doc, 0, 7) &&
+        jasper::set_string(&mut doc, 0, &good) && string_is(&doc, 0, "hé") && jasper::set_string(&mut doc, 0, good[0:1]) &&
+        string_is(&doc, 0, "h")
+}
+
+fn test_object_set_every_kind() -> bool {
+    var doc = jasper::new_document()
+    let done = jasper::set_object(&mut doc, 0)
+    let a = jasper::object_set_null(&mut doc, 0, "null")
+    let b = jasper::object_set_bool(&mut doc, 0, "bool", true)
+    let c = jasper::object_set_i64(&mut doc, 0, "int", 7)
+    let d = jasper::object_set_f64(&mut doc, 0, "float", 0.25)
+    let e = jasper::object_set_str(&mut doc, 0, "str", "text")
+    let f = jasper::object_set_array(&mut doc, 0, "array")
+    let g = jasper::object_set_object(&mut doc, 0, "object")
+    return a == 1 && b == 2 && c == 3 && d == 4 && e == 5 && f == 6 && g == 7 &&
+        is_json(&doc, 0, "{'null':null,'bool':true,'int':7,'float':0.25,'str':'text','array':[],'object':{}}") &&
+        jasper::get(&doc, 0, "float") == d
+}
+
+fn test_object_set_replaces_in_place() -> bool {
+    var doc = load("{'a': 1, 'b': [1, 2, 3], 'c': 3}")
+    let before = jasper::get(&doc, 0, "b")
+    let id = jasper::object_set_str(&mut doc, 0, "b", "two")
+    let again = jasper::object_set_i64(&mut doc, 0, "a", 10)
+    return id == before && again == jasper::get(&doc, 0, "a") && jasper::object_len(&doc, 0) == 3 &&
+        is_json(&doc, 0, "{'a':10,'b':'two','c':3}")
+}
+
+fn test_object_set_on_other_kinds_fails() -> bool {
+    var doc = load("[1, 'x', null]")
+    var ok = true
+    for id in 0..4 {
+        ok = jasper::object_set_null(&mut doc, id, "k") == -1 && jasper::object_set_bool(&mut doc, id, "k", true) == -1 && ok
+        ok = jasper::object_set_i64(&mut doc, id, "k", 1) == -1 && jasper::object_set_f64(&mut doc, id, "k", 1.0) == -1 && ok
+        ok = jasper::object_set_str(&mut doc, id, "k", "v") == -1 && jasper::object_set_array(&mut doc, id, "k") == -1 && ok
+        ok = jasper::object_set_object(&mut doc, id, "k") == -1 && ok
+    }
+    ok = jasper::object_set_i64(&mut doc, -1, "k", 1) == -1 && jasper::object_set_i64(&mut doc, 44, "k", 1) == -1 && ok
+    return ok && is_json(&doc, 0, "[1,'x',null]") && jasper::node_count(&doc) == 4
+}
+
+fn test_array_push_every_kind() -> bool {
+    var doc = jasper::new_document()
+    let done = jasper::set_array(&mut doc, 0)
+    let a = jasper::array_push_null(&mut doc, 0)
+    let b = jasper::array_push_bool(&mut doc, 0, false)
+    let c = jasper::array_push_i64(&mut doc, 0, -3)
+    let d = jasper::array_push_f64(&mut doc, 0, 1.5)
+    let e = jasper::array_push_str(&mut doc, 0, "s")
+    let f = jasper::array_push_array(&mut doc, 0)
+    let g = jasper::array_push_object(&mut doc, 0)
+    return a == 1 && b == 2 && c == 3 && d == 4 && e == 5 && f == 6 && g == 7 &&
+        is_json(&doc, 0, "[null,false,-3,1.5,'s',[],{}]") && jasper::array_at(&doc, 0, 4) == e
+}
+
+fn test_array_push_on_other_kinds_fails() -> bool {
+    var doc = load("{'a': 1}")
+    var ok = true
+    for id in -1..3 {
+        ok = jasper::array_push_null(&mut doc, id) == -1 && jasper::array_push_bool(&mut doc, id, true) == -1 && ok
+        ok = jasper::array_push_i64(&mut doc, id, 1) == -1 && jasper::array_push_f64(&mut doc, id, 1.0) == -1 && ok
+        ok = jasper::array_push_str(&mut doc, id, "v") == -1 && jasper::array_push_array(&mut doc, id) == -1 && ok
+        ok = jasper::array_push_object(&mut doc, id) == -1 && jasper::array_insert(&mut doc, id, 0) == -1 && ok
+        ok = !jasper::array_remove(&mut doc, id, 0) && ok
+    }
+    return ok && is_json(&doc, 0, "{'a':1}") && jasper::node_count(&doc) == 2
+}
+
+fn test_build_a_nested_document() -> bool {
+    var doc = jasper::new_document()
+    let done = jasper::set_object(&mut doc, 0)
+    let name = jasper::object_set_str(&mut doc, 0, "name", "jasper")
+    let tags = jasper::object_set_array(&mut doc, 0, "tags")
+    let t1 = jasper::array_push_str(&mut doc, tags, "json")
+    let t2 = jasper::array_push_str(&mut doc, tags, "parser")
+    let deps = jasper::object_set_object(&mut doc, 0, "deps")
+    let first = jasper::object_set_object(&mut doc, deps, "std")
+    let v = jasper::object_set_i64(&mut doc, first, "major", 1)
+    let matrix = jasper::object_set_array(&mut doc, 0, "matrix")
+    for row in 0..2 {
+        let r = jasper::array_push_array(&mut doc, matrix)
+        for col in 0..3 {
+            let cell = jasper::array_push_i64(&mut doc, r, (row * 3 + col) as i64)
+        }
+    }
+    return is_json(&doc, 0, "{'name':'jasper','tags':['json','parser'],'deps':{'std':{'major':1}},'matrix':[[0,1,2],[3,4,5]]}") &&
+        survives(&doc, &jasper::pretty_options(2)) && i64_is(&doc, jasper::get_path(&doc, "matrix[1][2]"), 5)
+}
+
+fn test_object_member_with_bytes_keys() -> bool {
+    var doc = jasper::new_document()
+    let done = jasper::set_object(&mut doc, 0)
+    let data = std::bytes_from_str("alpha=1;beta=2;alpha=3")
+    let a = jasper::object_member(&mut doc, 0, data[0:5])
+    let sa = jasper::set_i64(&mut doc, a, 1)
+    let b = jasper::object_member(&mut doc, 0, data[8:12])
+    let sb = jasper::set_i64(&mut doc, b, 2)
+    let again = jasper::object_member(&mut doc, 0, data[15:20])
+    let sc = jasper::set_i64(&mut doc, again, 3)
+    let bad = hex("6bff")
+    let nul = hex("6b006b")
+    let n = jasper::object_member(&mut doc, 0, &nul)
+    return again == a && b != a && jasper::object_member(&mut doc, 0, &bad) == -1 &&
+        jasper::object_member(&mut doc, a, data[0:5]) == -1 && jasper::object_member(&mut doc, -1, data[0:5]) == -1 &&
+        n > 0 && jasper::get(&doc, 0, "k\0k") == n && is_json(&doc, 0, "{'alpha':3,'beta':2,'k\\u0000k':null}")
+}
+
+fn test_array_insert() -> bool {
+    var doc = load("[1, 2, 3]")
+    let front = jasper::array_insert(&mut doc, 0, 0)
+    let a = jasper::set_str(&mut doc, front, "front")
+    let middle = jasper::array_insert(&mut doc, 0, 2)
+    let b = jasper::set_str(&mut doc, middle, "middle")
+    let end = jasper::array_insert(&mut doc, 0, 5)
+    let c = jasper::set_str(&mut doc, end, "end")
+    return front > 0 && is_json(&doc, 0, "['front',1,'middle',2,3,'end']") &&
+        jasper::array_insert(&mut doc, 0, 7) == -1 && jasper::array_insert(&mut doc, 0, -1) == -1 &&
+        jasper::array_len(&doc, 0) == 6 && jasper::array_at(&doc, 0, 2) == middle
+}
+
+fn test_array_insert_into_empty() -> bool {
+    var doc = load("[]")
+    let id = jasper::array_insert(&mut doc, 0, 0)
+    return id == 1 && is_json(&doc, 0, "[null]") && jasper::array_insert(&mut doc, 0, 2) == -1
+}
+
+fn test_array_remove() -> bool {
+    var doc = load("[0, 1, 2, 3, 4]")
+    let two = jasper::array_at(&doc, 0, 2)
+    var ok = jasper::array_remove(&mut doc, 0, 0) && is_json(&doc, 0, "[1,2,3,4]")
+    ok = jasper::array_remove(&mut doc, 0, 3) && is_json(&doc, 0, "[1,2,3]") && ok
+    ok = jasper::array_remove(&mut doc, 0, 1) && is_json(&doc, 0, "[1,3]") && ok
+    ok = !jasper::array_remove(&mut doc, 0, 2) && !jasper::array_remove(&mut doc, 0, -1) && ok
+    ok = jasper::array_remove(&mut doc, 0, 0) && jasper::array_remove(&mut doc, 0, 0) && is_json(&doc, 0, "[]") && ok
+    ok = !jasper::array_remove(&mut doc, 0, 0) && ok
+    // A removed node keeps its id and value; it is just no longer reachable.
+    let again = jasper::array_push_i64(&mut doc, 0, 9)
+    return ok && i64_is(&doc, two, 2) && is_json(&doc, 0, "[9]")
+}
+
+fn test_object_remove() -> bool {
+    var doc = load("{'a': 1, 'b': 2, 'c': 3, 'd': 4}")
+    var ok = jasper::object_remove(&mut doc, 0, "b") && is_json(&doc, 0, "{'a':1,'c':3,'d':4}")
+    ok = !jasper::object_remove(&mut doc, 0, "b") && !jasper::object_remove(&mut doc, 0, "zz") && ok
+    ok = jasper::get(&doc, 0, "b") == -1 && ok
+    ok = jasper::object_remove_at(&mut doc, 0, 0) && is_json(&doc, 0, "{'c':3,'d':4}") && ok
+    ok = !jasper::object_remove_at(&mut doc, 0, 2) && !jasper::object_remove_at(&mut doc, 0, -1) && ok
+    ok = jasper::object_remove_at(&mut doc, 0, 1) && jasper::object_remove(&mut doc, 0, "c") && is_json(&doc, 0, "{}") && ok
+    let back = jasper::object_set_i64(&mut doc, 0, "b", 5)
+    ok = !jasper::object_remove(&mut doc, back, "b") && !jasper::object_remove_at(&mut doc, back, 0) && ok
+    return ok && is_json(&doc, 0, "{'b':5}") && !jasper::object_remove(&mut doc, -1, "b")
+}
+
+fn test_removed_member_can_be_added_again_at_the_end() -> bool {
+    var doc = load("{'a': 1, 'b': 2, 'c': 3}")
+    let gone = jasper::object_remove(&mut doc, 0, "a")
+    let id = jasper::object_set_bool(&mut doc, 0, "a", true)
+    return gone && is_json(&doc, 0, "{'b':2,'c':3,'a':true}") && jasper::get(&doc, 0, "a") == id
+}
+
+fn test_remove_from_a_large_object() -> bool {
+    let text = thousand_members()
+    var doc = load_bytes(&text)
+    var ok = true
+    var key: bytes = seq_new()
+    // Remove every third member, by key and by position alternately.
+    var removed = 0
+    for i in 0..1000 {
+        if i % 3 == 0 {
+            key = std::bytes_from_str("member-")
+            std::append_i64_decimal(&mut key, i as i64)
+            let at = jasper::get_bytes(&doc, 0, &key)
+            ok = at >= 0 && ok
+            if i % 2 == 0 {
+                match std::try_to_str(std::clone_bytes(&key)) {
+                    Ok(name) => { ok = jasper::object_remove(&mut doc, 0, &name) && ok }
+                    Err(b) => { ok = false }
+                }
+            } else {
+                var pos = -1
+                for m in 0..jasper::object_len(&doc, 0) {
+                    if jasper::object_value_at(&doc, 0, m) == at {
+                        pos = m
+                    }
+                }
+                ok = jasper::object_remove_at(&mut doc, 0, pos) && ok
+            }
+            removed += 1
+        }
+    }
+    ok = jasper::object_len(&doc, 0) == 1000 - removed && ok
+    for i in 0..1000 {
+        key = std::bytes_from_str("member-")
+        std::append_i64_decimal(&mut key, i as i64)
+        let found = jasper::get_bytes(&doc, 0, &key) >= 0
+        ok = found == (i % 3 != 0) && ok
+    }
+    return ok && survives(&doc, &jasper::compact_options())
+}
+
+// Two containers that grow in turn force each other's entries to move.
+fn test_interleaved_growth() -> bool {
+    var doc = jasper::new_document()
+    let done = jasper::set_array(&mut doc, 0)
+    let a = jasper::array_push_array(&mut doc, 0)
+    let b = jasper::array_push_array(&mut doc, 0)
+    let o = jasper::array_push_object(&mut doc, 0)
+    var key: bytes = seq_new()
+    for i in 0..3000 {
+        let x = jasper::array_push_i64(&mut doc, a, i as i64)
+        let y = jasper::array_push_i64(&mut doc, b, (-i) as i64)
+        key = std::bytes_from_str("k")
+        std::append_i64_decimal(&mut key, i as i64)
+        let m = jasper::object_member(&mut doc, o, &key)
+        let s = jasper::set_i64(&mut doc, m, (i * 2) as i64)
+    }
+    var ok = jasper::array_len(&doc, a) == 3000 && jasper::array_len(&doc, b) == 3000 && jasper::object_len(&doc, o) == 3000
+    for i in 0..3000 {
+        ok = i64_is(&doc, jasper::array_at(&doc, a, i), i as i64) && i64_is(&doc, jasper::array_at(&doc, b, i), (-i) as i64) && ok
+        key = std::bytes_from_str("k")
+        std::append_i64_decimal(&mut key, i as i64)
+        ok = i64_is(&doc, jasper::get_bytes(&doc, o, &key), (i * 2) as i64) && ok
+    }
+    return ok && jasper::array_len(&doc, 0) == 3 && survives(&doc, &jasper::compact_options())
+}
+
+fn test_edit_a_parsed_document() -> bool {
+    var doc = load("{'users': [{'name': 'ann', 'age': 30}, {'name': 'bob', 'age': 25}], 'count': 2}")
+    let users = jasper::get(&doc, 0, "users")
+    let cy = jasper::array_push_object(&mut doc, users)
+    let n = jasper::object_set_str(&mut doc, cy, "name", "cy")
+    let a = jasper::object_set_i64(&mut doc, cy, "age", 41)
+    let c = jasper::object_set_i64(&mut doc, 0, "count", 3)
+    let gone = jasper::array_remove(&mut doc, users, 0)
+    let bob = jasper::array_at(&doc, users, 0)
+    let extra = jasper::object_set_array(&mut doc, bob, "roles")
+    let role = jasper::array_push_str(&mut doc, extra, "admin")
+    return gone && is_json(&doc, 0, "{'users':[{'name':'bob','age':25,'roles':['admin']},{'name':'cy','age':41}],'count':3}")
+}
+
+fn test_set_replaces_a_container() -> bool {
+    var doc = load("{'a': {'deep': [1, 2, 3]}, 'b': 1}")
+    let a = jasper::get(&doc, 0, "a")
+    let inner = jasper::get(&doc, a, "deep")
+    let done = jasper::set_i64(&mut doc, a, 5)
+    // The old array is unreachable but still a valid, readable node.
+    return done && is_json(&doc, 0, "{'a':5,'b':1}") && jasper::array_len(&doc, inner) == 3 &&
+        jasper::set_array(&mut doc, a) && jasper::array_push_i64(&mut doc, a, 6) > 0 && is_json(&doc, 0, "{'a':[6],'b':1}") &&
+        jasper::set_array(&mut doc, a) && is_json(&doc, 0, "{'a':[],'b':1}")
+}
+
+// ---------------------------------------------------------------------------
+// Copying and comparing
+// ---------------------------------------------------------------------------
+
+fn test_copy_between_documents() -> bool {
+    var src = load("{'a': [1, 2.5, 'x', null, true, {'k': [[]]}], 'big': 123456789012345678901234567890, 'f': 1.50}")
+    var dst = jasper::new_document()
+    var ok = jasper::copy(&mut dst, 0, &src, 0) && jasper::equal(&src, 0, &dst, 0)
+    ok = is_json(&dst, 0, "{'a':[1,2.5,'x',null,true,{'k':[[]]}],'big':123456789012345678901234567890,'f':1.50}") && ok
+    // The copy is independent of the source.
+    let changed = jasper::object_set_i64(&mut src, 0, "big", 0)
+    let list = jasper::get(&src, 0, "a")
+    let more = jasper::array_push_i64(&mut src, list, 9)
+    return ok && is_json(&dst, 0, "{'a':[1,2.5,'x',null,true,{'k':[[]]}],'big':123456789012345678901234567890,'f':1.50}") &&
+        !jasper::equal(&src, 0, &dst, 0)
+}
+
+fn test_copy_a_subtree_into_a_member() -> bool {
+    let src = load("{'config': {'port': 80, 'hosts': ['a', 'b']}, 'other': 1}")
+    var dst = load("{'name': 'app', 'config': null}")
+    let slot = jasper::get(&dst, 0, "config")
+    let fresh = jasper::object_set_null(&mut dst, 0, "hosts")
+    return jasper::copy(&mut dst, slot, &src, jasper::get(&src, 0, "config")) &&
+        jasper::copy(&mut dst, fresh, &src, jasper::get_path(&src, "config.hosts")) &&
+        is_json(&dst, 0, "{'name':'app','config':{'port':80,'hosts':['a','b']},'hosts':['a','b']}") &&
+        jasper::equal(&dst, slot, &src, jasper::get(&src, 0, "config"))
+}
+
+fn test_copy_missing_nodes() -> bool {
+    let src = load("[1]")
+    var dst = load("[2]")
+    return !jasper::copy(&mut dst, 5, &src, 0) && !jasper::copy(&mut dst, 0, &src, 9) && !jasper::copy(&mut dst, -1, &src, -1) &&
+        is_json(&dst, 0, "[2]") && !jasper::copy_within(&mut dst, 0, 7) && !jasper::copy_within(&mut dst, 7, 0)
+}
+
+fn test_copy_within() -> bool {
+    var doc = load("{'a': {'x': [1, 2]}, 'b': null}")
+    let a = jasper::get(&doc, 0, "a")
+    let b = jasper::get(&doc, 0, "b")
+    var ok = jasper::copy_within(&mut doc, b, a) && is_json(&doc, 0, "{'a':{'x':[1,2]},'b':{'x':[1,2]}}")
+    // A value copied into its own child sees itself as it was.
+    let x = jasper::get(&doc, a, "x")
+    ok = jasper::copy_within(&mut doc, x, a) && is_json(&doc, a, "{'x':{'x':[1,2]}}") && ok
+    // A value copied over its own parent.
+    ok = jasper::copy_within(&mut doc, 0, b) && is_json(&doc, 0, "{'x':[1,2]}") && ok
+    return ok && jasper::copy_within(&mut doc, 0, 0) && is_json(&doc, 0, "{'x':[1,2]}")
+}
+
+fn test_copy_keeps_large_objects_indexed() -> bool {
+    let text = thousand_members()
+    let src = load_bytes(&text)
+    var dst = jasper::new_document()
+    var ok = jasper::copy(&mut dst, 0, &src, 0) && jasper::equal(&src, 0, &dst, 0)
+    ok = i64_is(&dst, jasper::get(&dst, 0, "member-919"), 1) && jasper::get(&dst, 0, "member-x") == -1 && ok
+    let added = jasper::object_set_i64(&mut dst, 0, "extra", 1)
+    return ok && jasper::object_len(&dst, 0) == 1001 && jasper::get(&dst, 0, "extra") == added && !jasper::equal(&src, 0, &dst, 0)
+}
+
+fn test_copy_compacts() -> bool {
+    var doc = load("{'keep': [1, 2], 'drop': [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]}")
+    let gone = jasper::object_remove(&mut doc, 0, "drop")
+    var fresh = jasper::new_document()
+    return gone && jasper::copy(&mut fresh, 0, &doc, 0) && jasper::node_count(&doc) == 15 && jasper::node_count(&fresh) == 4 &&
+        jasper::equal(&doc, 0, &fresh, 0) && jasper::memory_used(&fresh) < jasper::memory_used(&doc)
+}
+
+fn eq(a: &str, b: &str) -> bool {
+    let x = load(a)
+    let y = load(b)
+    return jasper::equal(&x, 0, &y, 0) && jasper::equal(&y, 0, &x, 0)
+}
+
+fn ne(a: &str, b: &str) -> bool {
+    let x = load(a)
+    let y = load(b)
+    return !jasper::equal(&x, 0, &y, 0) && !jasper::equal(&y, 0, &x, 0)
+}
+
+fn test_equal_scalars() -> bool {
+    return eq("null", "null") && eq("true", "true") && eq("'a'", "'a'") && eq("''", "''") && ne("true", "false") &&
+        ne("null", "false") && ne("'a'", "'b'") && ne("'a'", "'ab'") && ne("0", "null") && ne("0", "false") &&
+        ne("'1'", "1") && ne("''", "null") && ne("[]", "{}") && ne("[]", "null") && ne("'A'", "'a'")
+}
+
+fn test_equal_numbers_by_value() -> bool {
+    return eq("1", "1.0") && eq("1", "1e0") && eq("100", "1e2") && eq("-0", "0") && eq("0.0", "-0.0") && eq("1.5", "15e-1") &&
+        eq("9223372036854775807", "9223372036854775807") && eq("-9223372036854775808", "-9223372036854775808.0") &&
+        eq("0.1", "0.10") && eq("1E3", "1000") &&
+        ne("1", "2") && ne("1", "1.5") && ne("1", "1.0000000000000002") && ne("0.1", "0.2") && ne("-1", "1") &&
+        ne("9223372036854775807", "9223372036854775808") && ne("9223372036854775807", "9223372036854775806") &&
+        eq("9223372036854775808", "9223372036854775808.0") && ne("9007199254740993", "9007199254740992.0") &&
+        eq("9007199254740992", "9007199254740992.0") && eq("1e300", "1.0e300") && ne("1e300", "1")
+}
+
+fn test_equal_arrays() -> bool {
+    return eq("[]", "[]") && eq("[1, 2, 3]", "[1,2,3]") && eq("[[1], [2, [3]]]", "[[1.0], [2, [3]]]") && ne("[1, 2]", "[2, 1]") &&
+        ne("[1]", "[1, 1]") && ne("[[]]", "[]") && ne("[[1]]", "[[2]]") && ne("[1, [2]]", "[1, 2]")
+}
+
+fn test_equal_objects_ignore_member_order() -> bool {
+    return eq("{}", "{}") && eq("{'a': 1, 'b': 2}", "{'b': 2, 'a': 1}") &&
+        eq("{'a': {'x': [1, {'y': 2, 'z': 3}]}, 'b': null}", "{'b': null, 'a': {'x': [1, {'z': 3, 'y': 2}]}}") &&
+        ne("{'a': 1}", "{'a': 2}") && ne("{'a': 1}", "{'b': 1}") && ne("{'a': 1}", "{'a': 1, 'b': 2}") &&
+        ne("{'a': 1, 'b': 2}", "{'a': 1, 'c': 2}") && ne("{'a': [1, 2]}", "{'a': [2, 1]}") && ne("{'': 1}", "{}") &&
+        eq("{'a': 1, 'a': 2}", "{'a': 2}")
+}
+
+fn test_equal_large_objects_in_any_order() -> bool {
+    var forward = std::bytes_from_str("{")
+    var backward = std::bytes_from_str("{")
+    for i in 0..300 {
+        if i > 0 {
+            push(forward, ',')
+            push(backward, ',')
+        }
+        std::append_str(&mut forward, "\"k")
+        std::append_i64_decimal(&mut forward, i as i64)
+        std::append_str(&mut forward, "\":")
+        std::append_i64_decimal(&mut forward, i as i64)
+        std::append_str(&mut backward, "\"k")
+        std::append_i64_decimal(&mut backward, (299 - i) as i64)
+        std::append_str(&mut backward, "\":")
+        std::append_i64_decimal(&mut backward, (299 - i) as i64)
+    }
+    push(forward, '}')
+    push(backward, '}')
+    let a = load_bytes(&forward)
+    var b = load_bytes(&backward)
+    var ok = jasper::equal(&a, 0, &b, 0) && jasper::equal(&b, 0, &a, 0)
+    let changed = jasper::object_set_i64(&mut b, 0, "k150", -1)
+    return ok && !jasper::equal(&a, 0, &b, 0) && !jasper::equal(&b, 0, &a, 0)
+}
+
+fn test_equal_subtrees_and_missing_nodes() -> bool {
+    let a = load("{'x': [1, 2], 'y': [1, 2], 'z': [1, 3]}")
+    let b = load("[[1, 2]]")
+    let x = jasper::get(&a, 0, "x")
+    let y = jasper::get(&a, 0, "y")
+    let z = jasper::get(&a, 0, "z")
+    return jasper::equal(&a, x, &a, y) && !jasper::equal(&a, x, &a, z) && jasper::equal(&a, x, &b, 1) &&
+        jasper::equal(&a, 0, &a, 0) && !jasper::equal(&a, -1, &a, -1) && !jasper::equal(&a, 0, &b, 99) && !jasper::equal(&a, 99, &b, 0)
+}
+
+fn test_equal_non_finite() -> bool {
+    var a = jasper::new_document()
+    var b = jasper::new_document()
+    let x = jasper::set_f64(&mut a, 0, 0.0 / 0.0)
+    let y = jasper::set_f64(&mut b, 0, 0.0 / 0.0)
+    var ok = !jasper::equal(&a, 0, &b, 0) && !jasper::equal(&a, 0, &a, 0)
+    let x2 = jasper::set_f64(&mut a, 0, 1.0 / 0.0)
+    let y2 = jasper::set_f64(&mut b, 0, 1.0 / 0.0)
+    ok = jasper::equal(&a, 0, &b, 0) && ok
+    let y3 = jasper::set_i64(&mut b, 0, 9223372036854775807)
+    ok = !jasper::equal(&a, 0, &b, 0) && !jasper::equal(&b, 0, &a, 0) && ok
+    let x3 = jasper::set_f64(&mut a, 0, 9223372036854775808.0)
+    return ok && !jasper::equal(&a, 0, &b, 0) && !jasper::equal(&b, 0, &a, 0)
+}
+
+fn test_node_count_and_memory() -> bool {
+    let doc = load("[1, 2, 3]")
+    let strings = load("['abcdefghij', 'abcdefghij']")
+    // Four nodes of 12 bytes and five links of 4 (two of them the array's
+    // header); three nodes, four links and twenty bytes of text.
+    return jasper::node_count(&doc) == 4 && jasper::memory_used(&doc) == 68 &&
+        jasper::memory_used(&strings) == 72
+}
+
+// ---------------------------------------------------------------------------
+// Serializing
+// ---------------------------------------------------------------------------
+
+fn test_serialize_compact() -> bool {
+    let doc = load(" { 'a' : [ 1 , 2.5 , 'x' , null , true , false ] , 'b' : { } , 'c' : [ ] , 'd' : { 'e' : [ [ ] , { } ] } } ")
+    return is_json(&doc, 0, "{'a':[1,2.5,'x',null,true,false],'b':{},'c':[],'d':{'e':[[],{}]}}")
+}
+
+fn test_serialize_pretty() -> bool {
+    let doc = load("{'a': [1, 2], 'b': {}, 'c': [], 'd': {'e': null}, 'f': [[], [3]]}")
+    let two = ser(&doc, 0, &jasper::pretty_options(2))
+    let four = ser(&doc, 0, &jasper::pretty_options(4))
+    return same(&two, "{\n  'a': [\n    1,\n    2\n  ],\n  'b': {},\n  'c': [],\n  'd': {\n    'e': null\n  },\n  'f': [\n    [],\n    [\n      3\n    ]\n  ]\n}") &&
+        same(&four, "{\n    'a': [\n        1,\n        2\n    ],\n    'b': {},\n    'c': [],\n    'd': {\n        'e': null\n    },\n    'f': [\n        [],\n        [\n            3\n        ]\n    ]\n}")
+}
+
+fn test_serialize_pretty_tabs() -> bool {
+    let doc = load("{'a': [1, {'b': 2}]}")
+    var o = jasper::compact_options()
+    o.indent_tabs = true
+    let text = ser(&doc, 0, &o)
+    return same(&text, "{\n\t'a': [\n\t\t1,\n\t\t{\n\t\t\t'b': 2\n\t\t}\n\t]\n}")
+}
+
+fn test_pretty_scalars_and_empties() -> bool {
+    let o = jasper::pretty_options(2)
+    let a = load("42")
+    let b = load("[]")
+    let c = load("{}")
+    let d = load("[[]]")
+    let ta = ser(&a, 0, &o)
+    let tb = ser(&b, 0, &o)
+    let tc = ser(&c, 0, &o)
+    let td = ser(&d, 0, &o)
+    return exact(&ta, "42") && exact(&tb, "[]") && exact(&tc, "{}") && exact(&td, "[\n  []\n]")
+}
+
+fn test_pretty_options_clamp_the_indent() -> bool {
+    let doc = load("[1]")
+    let zero = ser(&doc, 0, &jasper::pretty_options(0))
+    let negative = ser(&doc, 0, &jasper::pretty_options(-4))
+    let huge = ser(&doc, 0, &jasper::pretty_options(1000))
+    var o = jasper::compact_options()
+    o.indent = 1000
+    let direct = ser(&doc, 0, &o)
+    o.indent = -3
+    let below = ser(&doc, 0, &o)
+    return exact(&zero, "[\n 1\n]") && exact(&negative, "[\n 1\n]") && len(huge) == 1 + 1 + 32 + 1 + 1 + 1 &&
+        std::bytes_eq(&huge, &direct) && exact(&below, "[1]")
+}
+
+fn test_serialize_a_subtree() -> bool {
+    let doc = load("{'a': {'b': [1, 2, {'c': 3}]}}")
+    let b = jasper::get_path(&doc, "a.b")
+    let text = ser(&doc, b, &jasper::pretty_options(2))
+    return is_json(&doc, b, "[1,2,{'c':3}]") && is_json(&doc, jasper::get_path(&doc, "a.b[2].c"), "3") &&
+        same(&text, "[\n  1,\n  2,\n  {\n    'c': 3\n  }\n]")
+}
+
+fn test_serialize_appends_to_the_buffer() -> bool {
+    let doc = load("[1]")
+    var out = std::bytes_from_str("data = ")
+    let o = jasper::compact_options()
+    var ok = true
+    match jasper::serialize(&doc, 0, &o, &mut out) {
+        Ok(done) => { ok = done }
+        Err(e) => { ok = false }
+    }
+    push(out, ';')
+    return ok && jasper::to_compact(&doc, 0, &mut out) && jasper::to_pretty(&doc, 0, &mut out) && exact(&out, "data = [1];[1][\n  1\n]")
+}
+
+fn test_serialize_missing_node() -> bool {
+    let doc = load("[1]")
+    var out = std::bytes_from_str("keep")
+    let o = jasper::compact_options()
+    var ok = true
+    match jasper::serialize(&doc, 2, &o, &mut out) {
+        Ok(done) => { ok = false }
+        Err(e) => { ok = sk(e) == 1 }
+    }
+    match jasper::serialize(&doc, -1, &o, &mut out) {
+        Ok(done) => { ok = false }
+        Err(e) => { ok = sk(e) == 1 && ok }
+    }
+    return ok && !jasper::to_compact(&doc, 9, &mut out) && !jasper::to_pretty(&doc, -1, &mut out) && exact(&out, "keep")
+}
+
+fn test_string_escaping() -> bool {
+    var doc = jasper::new_document()
+    var all: bytes = seq_new()
+    for c in 0..128 {
+        push(all, c as u8)
+    }
+    let done = jasper::set_string(&mut doc, 0, &all)
+    let text = compact(&doc, 0)
+    return done && exact(&text, "\"\\u0000\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007\\b\\t\\n\\u000b\\f\\r\\u000e\\u000f\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017\\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f !\\\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\x7f\"") &&
+        survives(&doc, &jasper::compact_options())
+}
+
+fn test_non_ascii_is_written_raw_by_default() -> bool {
+    let text = std::bytes_from_str("[\"\\u00e9\\u20ac\\ud83d\\ude00\", \"é€😀\"]")
+    let doc = load_bytes(&text)
+    return is_json(&doc, 0, "['é€😀','é€😀']")
+}
+
+fn test_escape_non_ascii() -> bool {
+    let doc = load("{'é': ['é€😀', 'a\x7fz', '\xc2\x80\xdf\xbf\xe0\xa0\x80\xef\xbf\xbf\xf0\x90\x80\x80\xf4\x8f\xbf\xbf']}")
+    var o = jasper::compact_options()
+    o.escape_non_ascii = true
+    let text = ser(&doc, 0, &o)
+    var ascii = true
+    for c in &text {
+        if *c >= 128 {
+            ascii = false
+        }
+    }
+    return ascii && exact(&text, "{\"\\u00e9\":[\"\\u00e9\\u20ac\\ud83d\\ude00\",\"a\x7fz\",\"\\u0080\\u07ff\\u0800\\uffff\\ud800\\udc00\\udbff\\udfff\"]}") &&
+        survives(&doc, &o)
+}
+
+fn test_escape_slash() -> bool {
+    let doc = load("{'a/b': '</script>', 'u': 'http://x/y'}")
+    var o = jasper::compact_options()
+    o.escape_slash = true
+    let text = ser(&doc, 0, &o)
+    return exact(&text, "{\"a\\/b\":\"<\\/script>\",\"u\":\"http:\\/\\/x\\/y\"}") && survives(&doc, &o) &&
+        is_json(&doc, 0, "{'a/b':'</script>','u':'http://x/y'}")
+}
+
+fn test_escape_html() -> bool {
+    let doc = load("{'<k>': '<script>a && b</script>', 'sep': 'x\xe2\x80\xa8y\xe2\x80\xa9z', 'other': 'é\xe2\x80\xa7\xe2\x80\xaa'}")
+    var o = jasper::compact_options()
+    o.escape_html = true
+    let text = ser(&doc, 0, &o)
+    return exact(&text, "{\"\\u003ck\\u003e\":\"\\u003cscript\\u003ea \\u0026\\u0026 b\\u003c/script\\u003e\",\"sep\":\"x\\u2028y\\u2029z\",\"other\":\"é\xe2\x80\xa7\xe2\x80\xaa\"}") &&
+        survives(&doc, &o)
+}
+
+fn test_sort_keys() -> bool {
+    let doc = load("{'b': 1, 'a': {'z': 1, 'y': [{'d': 1, 'c': 2}], 'x': 3}, 'B': 2, '': 0, 'aa': 4, 'é': 5, 'a b': 6, '10': 7, '9': 8}")
+    var o = jasper::compact_options()
+    o.sort_keys = true
+    let text = ser(&doc, 0, &o)
+    o.indent = 1
+    let pretty = ser(&doc, jasper::get(&doc, 0, "a"), &o)
+    // Sorting is by byte, so by code point; the stored order is untouched.
+    return same(&text, "{'':0,'10':7,'9':8,'B':2,'a':{'x':3,'y':[{'c':2,'d':1}],'z':1},'a b':6,'aa':4,'b':1,'é':5}") &&
+        same(&pretty, "{\n 'x': 3,\n 'y': [\n  {\n   'c': 2,\n   'd': 1\n  }\n ],\n 'z': 1\n}") &&
+        key_is(&doc, 0, 0, "b") && survives(&doc, &o)
+}
+
+fn test_sort_keys_large_object() -> bool {
+    let text = thousand_members()
+    let doc = load_bytes(&text)
+    var o = jasper::compact_options()
+    o.sort_keys = true
+    let sorted_text = ser(&doc, 0, &o)
+    let sorted = load_bytes(&sorted_text)
+    var ok = jasper::object_len(&sorted, 0) == 1000 && jasper::equal(&doc, 0, &sorted, 0)
+    var prev: bytes = seq_new()
+    var cur: bytes = seq_new()
+    for i in 0..1000 {
+        cur = seq_new()
+        ok = jasper::object_key_at(&sorted, 0, i, &mut cur) && ok
+        if i > 0 {
+            ok = std::bytes_cmp(&prev, &cur) < 0 && ok
+        }
+        prev = std::clone_bytes(&cur)
+    }
+    // Already sorted, reversed and all-but-one sorted inputs sort too.
+    let again = ser(&sorted, 0, &o)
+    return ok && std::bytes_eq(&again, &sorted_text)
+}
+
+fn test_floats_are_written_shortest() -> bool {
+    var doc = jasper::new_document()
+    let done = jasper::set_array(&mut doc, 0)
+    let values = [0.1, 0.5, 100.0, 1.0e21, 1.0e-7, 5.0e-324, 1.7976931348623157e308, -2.5, 0.30000000000000004, 123456.789, 1.0e20, 0.000001, -0.0, 4.35, 1.0e23]
+    for v in values {
+        let id = jasper::array_push_f64(&mut doc, 0, v)
+    }
+    let text = compact(&doc, 0)
+    let back = load_bytes(&text)
+    var ok = true
+    for i in 0..15 {
+        ok = f64_is(&back, jasper::array_at(&back, 0, i), values[i]) && kind_is(&back, jasper::array_at(&back, 0, i), Kind::Float) && ok
+    }
+    return ok && exact(&text, "[0.1,0.5,100.0,1e+21,1e-7,5e-324,1.7976931348623157e+308,-2.5,0.30000000000000004,123456.789,100000000000000000000.0,0.000001,-0.0,4.35,1e+23]")
+}
+
+fn test_non_finite_is_an_error_by_default() -> bool {
+    var doc = load("{'a': [1, 2, {'b': null}], 'c': 'tail'}")
+    let slot = jasper::get_path(&doc, "a[2].b")
+    let o = jasper::compact_options()
+    let pretty = jasper::pretty_options(2)
+    var ok = true
+    var out = std::bytes_from_str("keep")
+    let nan = 0.0 / 0.0
+    let inf = 1.0 / 0.0
+    let values = [nan, inf, -inf]
+    for v in values {
+        let done = jasper::set_f64(&mut doc, slot, v)
+        match jasper::serialize(&doc, 0, &o, &mut out) {
+            Ok(x) => { ok = false }
+            Err(e) => { ok = sk(e) == 2 && ok }
+        }
+        match jasper::serialize(&doc, 0, &pretty, &mut out) {
+            Ok(x) => { ok = false }
+            Err(e) => { ok = sk(e) == 2 && ok }
+        }
+        ok = !jasper::to_compact(&doc, 0, &mut out) && !jasper::to_pretty(&doc, slot, &mut out) && ok
+    }
+    // Nothing was appended, and the rest of the document still serializes.
+    return ok && exact(&out, "keep") && is_json(&doc, jasper::get(&doc, 0, "c"), "'tail'")
+}
+
+fn test_non_finite_as_null() -> bool {
+    var doc = jasper::new_document()
+    let done = jasper::set_array(&mut doc, 0)
+    let a = jasper::array_push_f64(&mut doc, 0, 0.0 / 0.0)
+    let b = jasper::array_push_f64(&mut doc, 0, 1.0 / 0.0)
+    let c = jasper::array_push_f64(&mut doc, 0, -1.0 / 0.0)
+    let d = jasper::array_push_f64(&mut doc, 0, 1.5)
+    var o = jasper::compact_options()
+    o.non_finite = NonFinite::AsNull
+    let text = ser(&doc, 0, &o)
+    return exact(&text, "[null,null,null,1.5]") && kind_is(&doc, a, Kind::Float)
+}
+
+fn test_number_text_is_kept_by_default() -> bool {
+    let doc = load("[1.50, 1E2, 100000000000000000000, -0, 0.10e1, 1e-400, 1.0]")
+    var o = jasper::compact_options()
+    o.canonical_numbers = true
+    let canonical = ser(&doc, 0, &o)
+    return is_json(&doc, 0, "[1.50,1E2,100000000000000000000,-0,0.10e1,1e-400,1.0]") &&
+        exact(&canonical, "[1.5,100.0,100000000000000000000.0,-0.0,1.0,0.0,1.0]") && survives(&doc, &o)
+}
+
+fn test_serialize_wide_array() -> bool {
+    var text = std::bytes_from_str("[")
+    for i in 0..200000 {
+        if i > 0 {
+            push(text, ',')
+        }
+        std::append_i64_decimal(&mut text, (i * 37 - 1000) as i64)
+    }
+    push(text, ']')
+    let doc = load_bytes(&text)
+    let back = compact(&doc, 0)
+    return jasper::array_len(&doc, 0) == 200000 && i64_is(&doc, jasper::array_at(&doc, 0, 199999), 199999 * 37 - 1000) &&
+        std::bytes_eq(&back, &text)
+}
+
+// ---------------------------------------------------------------------------
+// The streaming writer
+// ---------------------------------------------------------------------------
+
+fn test_writer_compact() -> bool {
+    var w = jasper::writer_new(&jasper::compact_options())
+    var out: bytes = seq_new()
+    var ok = jasper::begin_object(&mut w, &mut out) && jasper::key(&mut w, &mut out, "name") && jasper::value_str(&mut w, &mut out, "jasper")
+    ok = jasper::key(&mut w, &mut out, "n") && jasper::value_i64(&mut w, &mut out, -5) && ok
+    ok = jasper::key(&mut w, &mut out, "list") && jasper::begin_array(&mut w, &mut out) && ok
+    ok = jasper::value_null(&mut w, &mut out) && jasper::value_bool(&mut w, &mut out, true) && jasper::value_bool(&mut w, &mut out, false) && ok
+    ok = jasper::value_f64(&mut w, &mut out, 0.5) && jasper::begin_array(&mut w, &mut out) && jasper::end_array(&mut w, &mut out) && ok
+    ok = jasper::begin_object(&mut w, &mut out) && jasper::end_object(&mut w, &mut out) && jasper::end_array(&mut w, &mut out) && ok
+    ok = jasper::key(&mut w, &mut out, "") && jasper::begin_object(&mut w, &mut out) && jasper::key(&mut w, &mut out, "k") && ok
+    ok = jasper::value_i64(&mut w, &mut out, 1) && jasper::end_object(&mut w, &mut out) && jasper::end_object(&mut w, &mut out) && ok
+    return ok && jasper::writer_finish(&mut w) && wk(jasper::writer_error(&w)) == 0 && !jasper::writer_failed(&w) &&
+        same(&out, "{'name':'jasper','n':-5,'list':[null,true,false,0.5,[],{}],'':{'k':1}}")
+}
+
+fn test_writer_pretty() -> bool {
+    var w = jasper::writer_new(&jasper::pretty_options(2))
+    var out: bytes = seq_new()
+    var ok = jasper::begin_object(&mut w, &mut out) && jasper::key(&mut w, &mut out, "a") && jasper::begin_array(&mut w, &mut out)
+    ok = jasper::value_i64(&mut w, &mut out, 1) && jasper::value_i64(&mut w, &mut out, 2) && jasper::end_array(&mut w, &mut out) && ok
+    ok = jasper::key(&mut w, &mut out, "b") && jasper::begin_object(&mut w, &mut out) && jasper::end_object(&mut w, &mut out) && ok
+    ok = jasper::key(&mut w, &mut out, "c") && jasper::begin_array(&mut w, &mut out) && jasper::end_array(&mut w, &mut out) && ok
+    ok = jasper::key(&mut w, &mut out, "d") && jasper::begin_object(&mut w, &mut out) && jasper::key(&mut w, &mut out, "e") && ok
+    ok = jasper::value_null(&mut w, &mut out) && jasper::end_object(&mut w, &mut out) && jasper::end_object(&mut w, &mut out) && ok
+    // Exactly what `serialize` writes for the same value.
+    let doc = load_bytes(&out)
+    let expect = ser(&doc, 0, &jasper::pretty_options(2))
+    return ok && jasper::writer_finish(&mut w) && std::bytes_eq(&out, &expect) &&
+        same(&out, "{\n  'a': [\n    1,\n    2\n  ],\n  'b': {},\n  'c': [],\n  'd': {\n    'e': null\n  }\n}")
+}
+
+fn test_writer_top_level_scalars() -> bool {
+    let o = jasper::compact_options()
+    var out: bytes = seq_new()
+    var w = jasper::writer_new(&o)
+    var ok = jasper::value_null(&mut w, &mut out) && jasper::writer_finish(&mut w)
+    push(out, ' ')
+    jasper::writer_reset(&mut w)
+    ok = jasper::value_bool(&mut w, &mut out, true) && jasper::writer_finish(&mut w) && ok
+    push(out, ' ')
+    jasper::writer_reset(&mut w)
+    ok = jasper::value_i64(&mut w, &mut out, 9223372036854775807) && jasper::writer_finish(&mut w) && ok
+    push(out, ' ')
+    jasper::writer_reset(&mut w)
+    ok = jasper::value_f64(&mut w, &mut out, 1.0e21) && jasper::writer_finish(&mut w) && ok
+    push(out, ' ')
+    jasper::writer_reset(&mut w)
+    ok = jasper::value_str(&mut w, &mut out, "a\"b\n") && jasper::writer_finish(&mut w) && ok
+    push(out, ' ')
+    jasper::writer_reset(&mut w)
+    ok = jasper::begin_array(&mut w, &mut out) && jasper::end_array(&mut w, &mut out) && jasper::writer_finish(&mut w) && ok
+    return ok && exact(&out, "null true 9223372036854775807 1e+21 \"a\\\"b\\n\" []")
+}
+
+// Each misuse returns false, appends nothing, and is remembered.
+fn test_writer_value_without_key() -> bool {
+    var w = jasper::writer_new(&jasper::compact_options())
+    var out: bytes = seq_new()
+    let a = jasper::begin_object(&mut w, &mut out)
+    return a && !jasper::value_i64(&mut w, &mut out, 1) && wk(jasper::writer_error(&w)) == 1 && exact(&out, "{") &&
+        !jasper::key(&mut w, &mut out, "k") && !jasper::end_object(&mut w, &mut out) && !jasper::writer_finish(&mut w) &&
+        wk(jasper::writer_error(&w)) == 1 && jasper::writer_failed(&w) && exact(&out, "{")
+}
+
+fn test_writer_every_value_needs_a_key() -> bool {
+    let o = jasper::compact_options()
+    let doc = load("[1]")
+    let s = std::bytes_from_str("x")
+    var ok = true
+    for which in 0..9 {
+        var w = jasper::writer_new(&o)
+        var out: bytes = seq_new()
+        let a = jasper::begin_object(&mut w, &mut out)
+        var r = true
+        if which == 0 { r = jasper::value_null(&mut w, &mut out) }
+        if which == 1 { r = jasper::value_bool(&mut w, &mut out, true) }
+        if which == 2 { r = jasper::value_i64(&mut w, &mut out, 1) }
+        if which == 3 { r = jasper::value_f64(&mut w, &mut out, 1.0) }
+        if which == 4 { r = jasper::value_str(&mut w, &mut out, "x") }
+        if which == 5 { r = jasper::value_string(&mut w, &mut out, &s) }
+        if which == 6 { r = jasper::begin_array(&mut w, &mut out) }
+        if which == 7 { r = jasper::begin_object(&mut w, &mut out) }
+        if which == 8 { r = jasper::value_tree(&mut w, &mut out, &doc, 0) }
+        ok = !r && wk(jasper::writer_error(&w)) == 1 && exact(&out, "{") && ok
+    }
+    return ok
+}
+
+fn test_writer_key_outside_an_object() -> bool {
+    let o = jasper::compact_options()
+    var top = jasper::writer_new(&o)
+    var out: bytes = seq_new()
+    var ok = !jasper::key(&mut top, &mut out, "k") && wk(jasper::writer_error(&top)) == 2 && len(out) == 0
+    var arr = jasper::writer_new(&o)
+    let a = jasper::begin_array(&mut arr, &mut out)
+    ok = !jasper::key(&mut arr, &mut out, "k") && wk(jasper::writer_error(&arr)) == 2 && exact(&out, "[") && ok
+    var done = jasper::writer_new(&o)
+    out = seq_new()
+    let b = jasper::value_i64(&mut done, &mut out, 1)
+    ok = !jasper::key(&mut done, &mut out, "k") && wk(jasper::writer_error(&done)) == 2 && exact(&out, "1") && ok
+    return ok
+}
+
+fn test_writer_key_after_key() -> bool {
+    var w = jasper::writer_new(&jasper::compact_options())
+    var out: bytes = seq_new()
+    let a = jasper::begin_object(&mut w, &mut out) && jasper::key(&mut w, &mut out, "a")
+    return a && !jasper::key(&mut w, &mut out, "b") && wk(jasper::writer_error(&w)) == 2 && exact(&out, "{\"a\":")
+}
+
+fn test_writer_key_without_value() -> bool {
+    var w = jasper::writer_new(&jasper::compact_options())
+    var out: bytes = seq_new()
+    let a = jasper::begin_object(&mut w, &mut out) && jasper::key(&mut w, &mut out, "a")
+    return a && !jasper::end_object(&mut w, &mut out) && wk(jasper::writer_error(&w)) == 3 && exact(&out, "{\"a\":")
+}
+
+fn test_writer_mismatched_end() -> bool {
+    let o = jasper::compact_options()
+    var w = jasper::writer_new(&o)
+    var out: bytes = seq_new()
+    let a = jasper::begin_array(&mut w, &mut out)
+    var ok = a && !jasper::end_object(&mut w, &mut out) && wk(jasper::writer_error(&w)) == 4 && exact(&out, "[")
+    var v = jasper::writer_new(&o)
+    out = seq_new()
+    let b = jasper::begin_object(&mut v, &mut out)
+    ok = b && !jasper::end_array(&mut v, &mut out) && wk(jasper::writer_error(&v)) == 4 && exact(&out, "{") && ok
+    return ok
+}
+
+fn test_writer_unbalanced_end() -> bool {
+    let o = jasper::compact_options()
+    var w = jasper::writer_new(&o)
+    var out: bytes = seq_new()
+    var ok = !jasper::end_array(&mut w, &mut out) && wk(jasper::writer_error(&w)) == 5 && len(out) == 0
+    var v = jasper::writer_new(&o)
+    let a = jasper::begin_object(&mut v, &mut out) && jasper::end_object(&mut v, &mut out)
+    ok = a && !jasper::end_object(&mut v, &mut out) && wk(jasper::writer_error(&v)) == 5 && exact(&out, "{}") && ok
+    return ok
+}
+
+fn test_writer_second_top_level_value() -> bool {
+    var w = jasper::writer_new(&jasper::compact_options())
+    var out: bytes = seq_new()
+    let a = jasper::begin_array(&mut w, &mut out) && jasper::end_array(&mut w, &mut out)
+    return a && !jasper::value_i64(&mut w, &mut out, 1) && wk(jasper::writer_error(&w)) == 6 && exact(&out, "[]") &&
+        !jasper::begin_array(&mut w, &mut out) && !jasper::writer_finish(&mut w)
+}
+
+fn test_writer_finish_incomplete() -> bool {
+    let o = jasper::compact_options()
+    var empty = jasper::writer_new(&o)
+    var out: bytes = seq_new()
+    var ok = !jasper::writer_finish(&mut empty) && wk(jasper::writer_error(&empty)) == 7
+    var open = jasper::writer_new(&o)
+    let a = jasper::begin_array(&mut open, &mut out) && jasper::value_i64(&mut open, &mut out, 1)
+    ok = a && jasper::writer_depth(&open) == 1 && !jasper::writer_finish(&mut open) && wk(jasper::writer_error(&open)) == 7 && ok
+    // Once failed, even a well-formed call is refused.
+    return ok && !jasper::end_array(&mut open, &mut out) && exact(&out, "[1")
+}
+
+fn test_writer_reset() -> bool {
+    var w = jasper::writer_new(&jasper::compact_options())
+    var out: bytes = seq_new()
+    let bad = jasper::end_array(&mut w, &mut out)
+    jasper::writer_reset(&mut w)
+    var ok = !bad && wk(jasper::writer_error(&w)) == 0 && jasper::writer_depth(&w) == 0
+    ok = jasper::begin_array(&mut w, &mut out) && jasper::begin_array(&mut w, &mut out) && ok
+    jasper::writer_reset(&mut w)
+    out = seq_new()
+    ok = jasper::begin_object(&mut w, &mut out) && jasper::end_object(&mut w, &mut out) && jasper::writer_finish(&mut w) && ok
+    return ok && exact(&out, "{}")
+}
+
+fn test_writer_depth() -> bool {
+    var w = jasper::writer_new(&jasper::compact_options())
+    var out: bytes = seq_new()
+    var ok = jasper::writer_depth(&w) == 0
+    for i in 0..1000 {
+        ok = jasper::begin_array(&mut w, &mut out) && ok
+    }
+    ok = jasper::writer_depth(&w) == 1000 && ok
+    for i in 0..1000 {
+        ok = jasper::end_array(&mut w, &mut out) && ok
+    }
+    let expect = nested_arrays(1000)
+    return ok && jasper::writer_depth(&w) == 0 && jasper::writer_finish(&mut w) && std::bytes_eq(&out, &expect)
+}
+
+fn test_writer_non_finite() -> bool {
+    var o = jasper::compact_options()
+    var w = jasper::writer_new(&o)
+    var out: bytes = seq_new()
+    let a = jasper::begin_array(&mut w, &mut out)
+    var ok = a && !jasper::value_f64(&mut w, &mut out, 0.0 / 0.0) && wk(jasper::writer_error(&w)) == 8 && exact(&out, "[")
+    o.non_finite = NonFinite::AsNull
+    var v = jasper::writer_new(&o)
+    out = seq_new()
+    ok = jasper::begin_array(&mut v, &mut out) && jasper::value_f64(&mut v, &mut out, 1.0 / 0.0) && ok
+    ok = jasper::value_f64(&mut v, &mut out, -1.0 / 0.0) && jasper::value_f64(&mut v, &mut out, 2.0) && jasper::end_array(&mut v, &mut out) && ok
+    return ok && exact(&out, "[null,null,2.0]")
+}
+
+fn test_writer_rejects_invalid_utf8() -> bool {
+    let o = jasper::compact_options()
+    let bad = hex("61ff")
+    let good = hex("c3a9")
+    var w = jasper::writer_new(&o)
+    var out: bytes = seq_new()
+    let a = jasper::begin_array(&mut w, &mut out) && jasper::value_string(&mut w, &mut out, &good)
+    var ok = a && !jasper::value_string(&mut w, &mut out, &bad) && wk(jasper::writer_error(&w)) == 9 && exact(&out, "[\"é\"")
+    var v = jasper::writer_new(&o)
+    out = seq_new()
+    let b = jasper::begin_object(&mut v, &mut out) && jasper::key_bytes(&mut v, &mut out, &good) && jasper::value_null(&mut v, &mut out)
+    ok = b && !jasper::key_bytes(&mut v, &mut out, &bad) && wk(jasper::writer_error(&v)) == 9 && exact(&out, "{\"é\":null") && ok
+    return ok
+}
+
+fn test_writer_value_tree() -> bool {
+    let doc = load("{'a': [1, {'b': null}], 'c': 1.50}")
+    var w = jasper::writer_new(&jasper::pretty_options(2))
+    var out: bytes = seq_new()
+    var ok = jasper::begin_object(&mut w, &mut out) && jasper::key(&mut w, &mut out, "first") && jasper::value_tree(&mut w, &mut out, &doc, 0)
+    ok = jasper::key(&mut w, &mut out, "list") && jasper::begin_array(&mut w, &mut out) && ok
+    ok = jasper::value_tree(&mut w, &mut out, &doc, jasper::get(&doc, 0, "a")) && jasper::value_tree(&mut w, &mut out, &doc, jasper::get(&doc, 0, "c")) && ok
+    ok = jasper::end_array(&mut w, &mut out) && jasper::end_object(&mut w, &mut out) && jasper::writer_finish(&mut w) && ok
+    // The embedded values are indented as `serialize` indents the whole.
+    let whole = load_bytes(&out)
+    let expect = ser(&whole, 0, &jasper::pretty_options(2))
+    return ok && std::bytes_eq(&out, &expect) && is_json(&whole, 0, "{'first':{'a':[1,{'b':null}],'c':1.50},'list':[[1,{'b':null}],1.50]}")
+}
+
+fn test_writer_value_tree_failures() -> bool {
+    var doc = load("[1, [2, null]]")
+    let o = jasper::compact_options()
+    var w = jasper::writer_new(&o)
+    var out: bytes = seq_new()
+    let a = jasper::begin_array(&mut w, &mut out)
+    var ok = a && !jasper::value_tree(&mut w, &mut out, &doc, 99) && wk(jasper::writer_error(&w)) == 10 && exact(&out, "[")
+    let nan = jasper::set_f64(&mut doc, 4, 0.0 / 0.0)
+    var v = jasper::writer_new(&o)
+    out = seq_new()
+    let b = jasper::begin_array(&mut v, &mut out) && jasper::value_i64(&mut v, &mut out, 7)
+    ok = b && nan && !jasper::value_tree(&mut v, &mut out, &doc, 0) && wk(jasper::writer_error(&v)) == 8 && exact(&out, "[7") && ok
+    return ok
+}
+
+fn test_writer_escaping_options() -> bool {
+    var o = jasper::compact_options()
+    o.escape_non_ascii = true
+    o.escape_slash = true
+    o.escape_html = true
+    var w = jasper::writer_new(&o)
+    var out: bytes = seq_new()
+    let ok = jasper::begin_object(&mut w, &mut out) && jasper::key(&mut w, &mut out, "é/<") && jasper::value_str(&mut w, &mut out, "a&b 😀") &&
+        jasper::end_object(&mut w, &mut out)
+    return ok && exact(&out, "{\"\\u00e9\\/\\u003c\":\"a\\u0026b \\ud83d\\ude00\"}")
+}
+
+fn test_writer_tabs() -> bool {
+    var o = jasper::compact_options()
+    o.indent_tabs = true
+    var w = jasper::writer_new(&o)
+    var out: bytes = seq_new()
+    let ok = jasper::begin_array(&mut w, &mut out) && jasper::begin_object(&mut w, &mut out) && jasper::key(&mut w, &mut out, "a") &&
+        jasper::value_i64(&mut w, &mut out, 1) && jasper::end_object(&mut w, &mut out) && jasper::end_array(&mut w, &mut out)
+    return ok && exact(&out, "[\n\t{\n\t\t\"a\": 1\n\t}\n]")
+}
+
+// The buffer may be emptied between calls: the writer never reads it back.
+fn test_writer_buffer_can_be_flushed() -> bool {
+    var w = jasper::writer_new(&jasper::compact_options())
+    var out: bytes = seq_new()
+    var all: bytes = seq_new()
+    var ok = jasper::begin_array(&mut w, &mut out)
+    for i in 0..100 {
+        ok = jasper::begin_object(&mut w, &mut out) && jasper::key(&mut w, &mut out, "i") && jasper::value_i64(&mut w, &mut out, i as i64) && ok
+        ok = jasper::end_object(&mut w, &mut out) && ok
+        std::append_bytes(&mut all, &out)
+        out = seq_new()
+    }
+    ok = jasper::end_array(&mut w, &mut out) && jasper::writer_finish(&mut w) && ok
+    std::append_bytes(&mut all, &out)
+    let doc = load_bytes(&all)
+    return ok && jasper::array_len(&doc, 0) == 100 && i64_is(&doc, jasper::get_path(&doc, "[99].i"), 99)
+}
+
+// A document written by the writer and the same one built as a tree agree.
+fn test_writer_agrees_with_the_tree() -> bool {
+    var w = jasper::writer_new(&jasper::compact_options())
+    var out: bytes = seq_new()
+    var doc = jasper::new_document()
+    let root = jasper::set_object(&mut doc, 0)
+    var ok = jasper::begin_object(&mut w, &mut out)
+    var key: bytes = seq_new()
+    for i in 0..300 {
+        key = std::bytes_from_str("key \"")
+        std::append_i64_decimal(&mut key, i as i64)
+        ok = jasper::key_bytes(&mut w, &mut out, &key) && jasper::begin_array(&mut w, &mut out) && ok
+        ok = jasper::value_i64(&mut w, &mut out, i as i64) && jasper::value_f64(&mut w, &mut out, (i as f64) / 8.0) && ok
+        ok = jasper::value_string(&mut w, &mut out, &key) && jasper::end_array(&mut w, &mut out) && ok
+        let m = jasper::object_member(&mut doc, 0, &key)
+        let a = jasper::set_array(&mut doc, m)
+        let x = jasper::array_push_i64(&mut doc, m, i as i64)
+        let y = jasper::array_push_f64(&mut doc, m, (i as f64) / 8.0)
+        let z = jasper::array_push_null(&mut doc, m)
+        let s = jasper::set_string(&mut doc, z, &key)
+    }
+    ok = jasper::end_object(&mut w, &mut out) && jasper::writer_finish(&mut w) && ok
+    let written = load_bytes(&out)
+    let tree = compact(&doc, 0)
+    return ok && jasper::equal(&doc, 0, &written, 0) && std::bytes_eq(&tree, &out)
+}
+
+// ---------------------------------------------------------------------------
+// The pull parser
+// ---------------------------------------------------------------------------
+
+fn token_is(t: Token, kind: i32, start: i32, end: i32) -> bool {
+    if tk(t.kind) != kind || t.start != start || t.end != end {
+        print("wrong token:")
+        print(tk(t.kind))
+        print(t.start)
+        print(t.end)
+        return false
+    }
+    return true
+}
+
+fn test_reader_tokens_and_spans() -> bool {
+    let input = q("{'a': [1, -2.5e3, 'x\\ny'], 'b': {'c': true, 'd': false}, 'e': null}")
+    var r = jasper::reader_new(&jasper::parse_options())
+    var ok = token_is(jasper::next_token(&mut r, &input), 1, 0, 1)
+    ok = token_is(jasper::next_token(&mut r, &input), 5, 1, 4) && ok
+    ok = token_is(jasper::next_token(&mut r, &input), 3, 6, 7) && ok
+    ok = token_is(jasper::next_token(&mut r, &input), 7, 7, 8) && ok
+    ok = token_is(jasper::next_token(&mut r, &input), 7, 10, 16) && ok
+    ok = token_is(jasper::next_token(&mut r, &input), 6, 18, 24) && ok
+    ok = jasper::reader_depth(&r) == 2 && ok
+    ok = token_is(jasper::next_token(&mut r, &input), 4, 24, 25) && ok
+    ok = token_is(jasper::next_token(&mut r, &input), 5, 27, 30) && ok
+    ok = token_is(jasper::next_token(&mut r, &input), 1, 32, 33) && ok
+    ok = token_is(jasper::next_token(&mut r, &input), 5, 33, 36) && ok
+    ok = token_is(jasper::next_token(&mut r, &input), 8, 38, 42) && ok
+    ok = token_is(jasper::next_token(&mut r, &input), 5, 44, 47) && ok
+    ok = token_is(jasper::next_token(&mut r, &input), 9, 49, 54) && ok
+    ok = token_is(jasper::next_token(&mut r, &input), 2, 54, 55) && ok
+    ok = token_is(jasper::next_token(&mut r, &input), 5, 57, 60) && ok
+    ok = token_is(jasper::next_token(&mut r, &input), 10, 62, 66) && ok
+    ok = token_is(jasper::next_token(&mut r, &input), 2, 66, 67) && ok
+    ok = jasper::reader_depth(&r) == 0 && ok
+    // `End` repeats.
+    ok = token_is(jasper::next_token(&mut r, &input), 11, 67, 67) && ok
+    ok = token_is(jasper::next_token(&mut r, &input), 11, 67, 67) && ok
+    match jasper::reader_error(&r) {
+        Some(e) => { ok = false }
+        None => { }
+    }
+    return ok
+}
+
+fn test_reader_token_values() -> bool {
+    let input = std::bytes_from_str("[\"plain\", \"esc\\u0041\\n\", 42, -7, 2.5, 1e2, 99999999999999999999, true]")
+    var r = jasper::reader_new(&jasper::parse_options())
+    var out: bytes = seq_new()
+    let open = jasper::next_token(&mut r, &input)
+    let plain = jasper::next_token(&mut r, &input)
+    let escaped = jasper::next_token(&mut r, &input)
+    let n1 = jasper::next_token(&mut r, &input)
+    let n2 = jasper::next_token(&mut r, &input)
+    let n3 = jasper::next_token(&mut r, &input)
+    let n4 = jasper::next_token(&mut r, &input)
+    let n5 = jasper::next_token(&mut r, &input)
+    let lit = jasper::next_token(&mut r, &input)
+    var ok = plain.plain && !escaped.plain && n1.plain && n2.plain && !n3.plain && !n4.plain && n5.plain
+    ok = jasper::token_string(&input, plain, &mut out) && exact(&out, "plain") && ok
+    out = seq_new()
+    ok = jasper::token_string(&input, escaped, &mut out) && exact(&out, "escA\n") && ok
+    match jasper::token_i64(&input, n1) {
+        Some(v) => { ok = v == 42 && ok }
+        None => { ok = false }
+    }
+    match jasper::token_i64(&input, n2) {
+        Some(v) => { ok = v == -7 && ok }
+        None => { ok = false }
+    }
+    match jasper::token_i64(&input, n3) {
+        Some(v) => { ok = false }
+        None => { }
+    }
+    match jasper::token_i64(&input, n5) {
+        Some(v) => { ok = false }
+        None => { }
+    }
+    match jasper::token_f64(&input, n3) {
+        Some(v) => { ok = v == 2.5 && ok }
+        None => { ok = false }
+    }
+    match jasper::token_f64(&input, n4) {
+        Some(v) => { ok = v == 100.0 && ok }
+        None => { ok = false }
+    }
+    match jasper::token_f64(&input, n1) {
+        Some(v) => { ok = v == 42.0 && ok }
+        None => { ok = false }
+    }
+    match jasper::token_f64(&input, n5) {
+        Some(v) => { ok = v == 1.0e20 && ok }
+        None => { ok = false }
+    }
+    // Value functions refuse tokens of another kind.
+    match jasper::token_i64(&input, plain) {
+        Some(v) => { ok = false }
+        None => { }
+    }
+    match jasper::token_f64(&input, lit) {
+        Some(v) => { ok = false }
+        None => { }
+    }
+    return ok && !jasper::token_string(&input, n1, &mut out) && !jasper::token_string(&input, open, &mut out) && exact(&out, "escA\n")
+}
+
+fn test_reader_key_tokens() -> bool {
+    let input = std::bytes_from_str("{\"k\\u00e9y\" : 1, \"plain\":2}")
+    var r = jasper::reader_new(&jasper::parse_options())
+    var out: bytes = seq_new()
+    let open = jasper::next_token(&mut r, &input)
+    let k1 = jasper::next_token(&mut r, &input)
+    let v1 = jasper::next_token(&mut r, &input)
+    let k2 = jasper::next_token(&mut r, &input)
+    return token_is(k1, 5, 1, 11) && !k1.plain && jasper::token_string(&input, k1, &mut out) && exact(&out, "kéy") &&
+        token_is(v1, 7, 14, 15) && token_is(k2, 5, 17, 24) && k2.plain
+}
+
+fn test_reader_error_is_sticky() -> bool {
+    let input = q("[1, 2 3]")
+    var r = jasper::reader_new(&jasper::parse_options())
+    var ok = token_is(jasper::next_token(&mut r, &input), 3, 0, 1)
+    ok = token_is(jasper::next_token(&mut r, &input), 7, 1, 2) && token_is(jasper::next_token(&mut r, &input), 7, 4, 5) && ok
+    ok = token_is(jasper::next_token(&mut r, &input), 12, 6, 6) && token_is(jasper::next_token(&mut r, &input), 12, 6, 6) && ok
+    match jasper::reader_error(&r) {
+        Some(e) => { ok = ek(e.kind) == 14 && e.offset == 6 && e.line == 1 && e.column == 7 && ok }
+        None => { ok = false }
+    }
+    return ok && jasper::reader_depth(&r) == 1
+}
+
+fn test_reader_does_not_range_check_numbers() -> bool {
+    let input = q("[1e999, 99999999999999999999999]")
+    var r = jasper::reader_new(&jasper::parse_options())
+    let open = jasper::next_token(&mut r, &input)
+    let huge = jasper::next_token(&mut r, &input)
+    let long = jasper::next_token(&mut r, &input)
+    var ok = tk(huge.kind) == 7 && tk(long.kind) == 7 && walk(&input, &jasper::parse_options()) == 4
+    match jasper::token_f64(&input, huge) {
+        Some(v) => { ok = false }
+        None => { }
+    }
+    match jasper::token_i64(&input, long) {
+        Some(v) => { ok = false }
+        None => { }
+    }
+    return ok && no_bytes(&input, ErrorKind::NumberOutOfRange, 1)
+}
+
+fn test_reader_reports_every_duplicate_key() -> bool {
+    let input = q("{'a': 1, 'a': 2}")
+    return walk(&input, &jasper::parse_options()) == 6
+}
+
+fn test_reader_with_options() -> bool {
+    let o = relaxed()
+    let input = q("/* c */ [1, // x\n 2, ]")
+    var r = jasper::reader_new(&o)
+    return token_is(jasper::next_token(&mut r, &input), 3, 8, 9) && token_is(jasper::next_token(&mut r, &input), 7, 9, 10) &&
+        token_is(jasper::next_token(&mut r, &input), 7, 18, 19) && token_is(jasper::next_token(&mut r, &input), 4, 21, 22) &&
+        token_is(jasper::next_token(&mut r, &input), 11, 22, 22)
+}
+
+fn test_reader_depth_limit() -> bool {
+    var o = jasper::parse_options()
+    o.max_depth = 2
+    let input = q("[[[]]]")
+    var r = jasper::reader_new(&o)
+    let a = jasper::next_token(&mut r, &input)
+    let b = jasper::next_token(&mut r, &input)
+    let c = jasper::next_token(&mut r, &input)
+    var ok = tk(c.kind) == 12 && jasper::reader_depth(&r) == 2
+    match jasper::reader_error(&r) {
+        Some(e) => { ok = ek(e.kind) == 18 && e.offset == 2 && ok }
+        None => { ok = false }
+    }
+    return ok
+}
+
+// Value functions given a token that does not come from this input must
+// refuse it, not trap.
+fn test_token_functions_with_forged_tokens() -> bool {
+    let input = q("['abc', 12]")
+    var out: bytes = seq_new()
+    var ok = true
+    var start = -3
+    while start < 14 {
+        var end = -3
+        while end < 14 {
+            let s = Token { kind: TokenKind::String, start: start, end: end, plain: false }
+            let k = Token { kind: TokenKind::Key, start: start, end: end, plain: true }
+            let n = Token { kind: TokenKind::Number, start: start, end: end, plain: true }
+            let a = jasper::token_string(&input, s, &mut out)
+            let b = jasper::token_string(&input, k, &mut out)
+            match jasper::token_i64(&input, n) {
+                Some(v) => { ok = (v == 12 || v == 1 || v == 2) && ok }
+                None => { }
+            }
+            match jasper::token_f64(&input, n) {
+                Some(v) => { ok = (v == 12.0 || v == 1.0 || v == 2.0) && ok }
+                None => { }
+            }
+            end += 1
+        }
+        start += 1
+    }
+    let bad = std::bytes_from_str("\"a\\u12\" \"\\q\" \"\\\"")
+    return ok && !jasper::token_string(&bad, Token { kind: TokenKind::String, start: 0, end: 7, plain: false }, &mut out) &&
+        !jasper::token_string(&bad, Token { kind: TokenKind::String, start: 8, end: 12, plain: false }, &mut out) &&
+        !jasper::token_string(&bad, Token { kind: TokenKind::String, start: 13, end: 16, plain: false }, &mut out)
+}
+
+// Summing the numbers of a document with the pull parser alone.
+fn test_reader_streaming_sum() -> bool {
+    var input = std::bytes_from_str("{\"rows\":[")
+    for i in 0..5000 {
+        if i > 0 {
+            push(input, ',')
+        }
+        std::append_str(&mut input, "{\"id\":")
+        std::append_i64_decimal(&mut input, i as i64)
+        std::append_str(&mut input, ",\"v\":[1,2.5]}")
+    }
+    std::append_str(&mut input, "]}")
+    var r = jasper::reader_new(&jasper::parse_options())
+    var ints: i64 = 0
+    var floats = 0.0
+    var keys = 0
+    while true {
+        let t = jasper::next_token(&mut r, &input)
+        let k = tk(t.kind)
+        if k == 11 || k == 12 {
+            break
+        }
+        if k == 5 {
+            keys += 1
+        }
+        if k == 7 {
+            match jasper::token_i64(&input, t) {
+                Some(v) => { ints += v }
+                None => {
+                    match jasper::token_f64(&input, t) {
+                        Some(x) => { floats += x }
+                        None => { }
+                    }
+                }
+            }
+        }
+    }
+    return ints == 12502500 && floats == 12500.0 && keys == 10001
+}
+
+// ---------------------------------------------------------------------------
+// JSON Lines
+// ---------------------------------------------------------------------------
+
+fn test_lines_basic() -> bool {
+    let input = q("{'a': 1}\n[2]\n'three'\n")
+    var l = jasper::lines_new()
+    var ok = jasper::next_line(&mut l, &input) && l.start == 0 && l.end == 8 && l.line == 1
+    ok = jasper::next_line(&mut l, &input) && l.start == 9 && l.end == 12 && l.line == 2 && ok
+    ok = jasper::next_line(&mut l, &input) && l.start == 13 && l.end == 20 && l.line == 3 && ok
+    ok = !jasper::next_line(&mut l, &input) && !jasper::next_line(&mut l, &input) && l.start == l.end && ok
+    return ok
+}
+
+fn test_lines_crlf_blank_lines_and_no_final_newline() -> bool {
+    let input = q("\n1\r\n\r\n   \t\n  2  \r\n\n3")
+    var l = jasper::lines_new()
+    var sum: i64 = 0
+    var lines = 0
+    var numbers: [i32] = seq_new()
+    while jasper::next_line(&mut l, &input) {
+        match jasper::parse(input[l.start:l.end]) {
+            Ok(doc) => { sum += jasper::i64_or(&doc, 0, "", 0) }
+            Err(e) => { return false }
+        }
+        push(numbers, l.line)
+        lines += 1
+    }
+    return lines == 3 && sum == 6 && numbers[0] == 2 && numbers[1] == 5 && numbers[2] == 7
+}
+
+fn test_lines_crlf_is_not_part_of_the_record() -> bool {
+    let input = q("[1]\r\n[22]\r\n")
+    var l = jasper::lines_new()
+    var ok = jasper::next_line(&mut l, &input) && l.start == 0 && l.end == 3
+    ok = jasper::next_line(&mut l, &input) && l.start == 5 && l.end == 9 && ok
+    return ok && !jasper::next_line(&mut l, &input)
+}
+
+fn test_lines_empty_inputs() -> bool {
+    let empty: bytes = seq_new()
+    let blank = q("\n\n \r\n\t")
+    var a = jasper::lines_new()
+    var b = jasper::lines_new()
+    return !jasper::next_line(&mut a, &empty) && !jasper::next_line(&mut b, &blank) && !jasper::next_line(&mut b, &blank)
+}
+
+fn test_lines_report_bad_records() -> bool {
+    let input = q("{'ok': true}\n{'ok': tru}\n[1, 2]\n")
+    var l = jasper::lines_new()
+    var good = 0
+    var bad_line = 0
+    var bad_column = 0
+    while jasper::next_line(&mut l, &input) {
+        match jasper::parse(input[l.start:l.end]) {
+            Ok(doc) => { good += 1 }
+            Err(e) => {
+                bad_line = l.line
+                bad_column = e.column
+            }
+        }
+    }
+    return good == 2 && bad_line == 2 && bad_column == 8
+}
+
+fn test_lines_round_trip_with_the_writer() -> bool {
+    var w = jasper::writer_new(&jasper::compact_options())
+    var out: bytes = seq_new()
+    var ok = true
+    for i in 0..50 {
+        jasper::writer_reset(&mut w)
+        ok = jasper::begin_object(&mut w, &mut out) && jasper::key(&mut w, &mut out, "n") && jasper::value_i64(&mut w, &mut out, i as i64) && ok
+        ok = jasper::key(&mut w, &mut out, "text") && jasper::value_str(&mut w, &mut out, "line\nbreak") && ok
+        ok = jasper::end_object(&mut w, &mut out) && jasper::writer_finish(&mut w) && ok
+        push(out, '\n')
+    }
+    var l = jasper::lines_new()
+    var count = 0
+    while jasper::next_line(&mut l, &out) {
+        let doc = load_bytes(&std::clone_bytes(out[l.start:l.end]))
+        ok = i64_is(&doc, jasper::get(&doc, 0, "n"), count as i64) && string_is(&doc, jasper::get(&doc, 0, "text"), "line\nbreak") && ok
+        count += 1
+    }
+    return ok && count == 50 && l.line == 50
+}
+
+// ---------------------------------------------------------------------------
+// Robustness
+// ---------------------------------------------------------------------------
+
+// A text with every construct: nesting, all escapes, surrogate pairs, raw
+// multi-byte UTF-8, every number form, duplicate keys, comments and trailing
+// commas (which only the relaxed parse accepts).
+fn tricky() -> bytes {
+    var t = hex("efbbbf")
+    std::append_str(&mut t, "/* c */{\"a\":[1,-2.5e+3,0.0,-0,1E9,123456789012345678901234567890,],// x\n \"s\":\"q\\\"\\\\\\/\\b\\f\\n\\r\\t\\u00e9\\ud83d\\ude00\\udc00é€😀\",\"a\":{\"\":null,\"t\":true,\"f\":false,},\"e\":[[],{},[[[{}]]]],}")
+    return t
+}
+
+fn tricky_strict() -> bytes {
+    return std::bytes_from_str("{\"a\":[1,-2.5e+3,0.0,-0,1E9,123456789012345678901234567890],\n \"s\":\"q\\\"\\\\\\/\\b\\f\\n\\r\\t\\u00e9\\ud83d\\ude00é€😀\",\"a\":{\"\":null,\"t\":true,\"f\":false},\"e\":[[],{},[[[{}]]]]}")
+}
+
+// Parses `input` with the pull parser and both tree parsers; whatever is
+// accepted must serialize and parse back to an equal value.
+fn exercise(input: &bytes) -> bool {
+    let strict = jasper::parse_options()
+    let loose = relaxed()
+    var ok = true
+    match jasper::parse(input) {
+        Ok(doc) => { ok = survives(&doc, &jasper::compact_options()) && walk(input, &strict) >= 1 && ok }
+        Err(e) => { ok = walk(input, &strict) == -1 || ek(e.kind) == 6 }
+    }
+    match jasper::parse_with(input, &loose) {
+        Ok(doc) => { ok = survives(&doc, &jasper::pretty_options(1)) && walk(input, &loose) >= 1 && ok }
+        Err(e) => { ok = (walk(input, &loose) == -1 || ek(e.kind) == 6) && ok }
+    }
+    if !ok {
+        print("failed on:")
+        print(input)
+    }
+    return ok
+}
+
+fn test_tricky_documents_parse() -> bool {
+    let strict = tricky_strict()
+    let loose = tricky()
+    let doc = load_with(&loose, &relaxed())
+    return yes_bytes(&strict) && jasper::object_len(&doc, 0) == 3 && no_bytes(&loose, ErrorKind::UnexpectedCharacter, 0) &&
+        is_json(&doc, 0, "{'a':{'':null,'t':true,'f':false},'s':'q\\\"\\\\/\\b\\f\\n\\r\\té😀\xef\xbf\xbdé€😀','e':[[],{},[[[{}]]]]}")
+}
+
+fn test_truncation_at_every_offset() -> bool {
+    let strict = tricky_strict()
+    let loose = tricky()
+    var ok = true
+    for cut in 0..len(strict) {
+        let part = std::clone_bytes(strict[0:cut])
+        ok = exercise(&part) && ok
+        // No proper prefix of an object is a complete text.
+        match jasper::parse(&part) {
+            Ok(doc) => { ok = false }
+            Err(e) => { }
+        }
+    }
+    for cut in 0..len(loose) {
+        let part = std::clone_bytes(loose[0:cut])
+        ok = exercise(&part) && ok
+        let tail = std::clone_bytes(loose[cut:len(loose)])
+        ok = exercise(&tail) && ok
+    }
+    return ok
+}
+
+fn substitutes() -> bytes {
+    var s = std::bytes_from_str("\"\\{}[],:0-e.tnu/* \n+E1")
+    push(s, 0)
+    push(s, 31)
+    push(s, 127)
+    push(s, 128)
+    push(s, 191)
+    push(s, 192)
+    push(s, 224)
+    push(s, 237)
+    push(s, 240)
+    push(s, 244)
+    push(s, 255)
+    return s
+}
+
+fn test_byte_substitution_strict_document() -> bool {
+    let base = tricky_strict()
+    let subs = substitutes()
+    var ok = true
+    for at in 0..len(base) {
+        for c in &subs {
+            var text = std::clone_bytes(&base)
+            text[at] = *c
+            ok = exercise(&text) && ok
+        }
+    }
+    return ok
+}
+
+fn test_byte_substitution_relaxed_document() -> bool {
+    let base = tricky()
+    let subs = substitutes()
+    var ok = true
+    for at in 0..len(base) {
+        for c in &subs {
+            var text = std::clone_bytes(&base)
+            text[at] = *c
+            ok = exercise(&text) && ok
+        }
+    }
+    return ok
+}
+
+fn test_byte_deletion_and_duplication() -> bool {
+    let base = tricky()
+    var ok = true
+    for at in 0..len(base) {
+        var shorter: bytes = seq_new()
+        var longer: bytes = seq_new()
+        for i in 0..len(base) {
+            if i != at {
+                push(shorter, base[i])
+            }
+            push(longer, base[i])
+            if i == at {
+                push(longer, base[i])
+            }
+        }
+        ok = exercise(&shorter) && exercise(&longer) && ok
+    }
+    return ok
+}
+
+// Every one-byte input: only the ten digits are JSON texts.
+fn test_every_one_byte_input() -> bool {
+    var accepted = 0
+    for c in 0..256 {
+        var text: bytes = seq_new()
+        push(text, c as u8)
+        match jasper::parse(&text) {
+            Ok(doc) => {
+                accepted += 1
+                if c < 48 || c > 57 {
+                    return false
+                }
+            }
+            Err(e) => { }
+        }
+    }
+    return accepted == 10
+}
+
+// Every two-byte input. The JSON texts among them: 90 two-digit integers,
+// 10 negative digits, 80 digits with white space on one side, `[]`, `{}`
+// and `""`.
+fn test_every_two_byte_input() -> bool {
+    var accepted = 0
+    var text: bytes = seq_new()
+    push(text, 0)
+    push(text, 0)
+    for a in 0..256 {
+        for b in 0..256 {
+            text[0] = a as u8
+            text[1] = b as u8
+            match jasper::parse(&text) {
+                Ok(doc) => { accepted += 1 }
+                Err(e) => { }
+            }
+        }
+    }
+    return check(accepted == 183, "wrong number of two-byte texts")
+}
+
+fn test_long_runs_are_linear() -> bool {
+    // A million digits after the point, a million spaces, a long key.
+    var number = std::bytes_from_str("[0.")
+    for i in 0..1000000 {
+        push(number, ('0' as i32 + i % 10) as u8)
+    }
+    push(number, ']')
+    var spaces = repeated(" ", 1000000)
+    std::append_str(&mut spaces, "1")
+    var key = std::bytes_from_str("{\"")
+    for i in 0..500000 {
+        push(key, 'k')
+    }
+    std::append_str(&mut key, "\":1}")
+    let a = load_bytes(&number)
+    let b = load_bytes(&spaces)
+    let c = load_bytes(&key)
+    var name: bytes = seq_new()
+    return kind_is(&a, 1, Kind::Float) && i64_is(&b, 0, 1) && jasper::object_key_at(&c, 0, 0, &mut name) && len(name) == 500000
+}
+
+fn test_many_small_objects() -> bool {
+    var text = std::bytes_from_str("[")
+    for i in 0..50000 {
+        if i > 0 {
+            push(text, ',')
+        }
+        std::append_str(&mut text, "{\"a\":{},\"b\":[],\"c\":[{}]}")
+    }
+    push(text, ']')
+    let doc = load_bytes(&text)
+    let back = compact(&doc, 0)
+    return jasper::node_count(&doc) == 1 + 50000 * 5 && std::bytes_eq(&back, &text)
+}
+
+// ---------------------------------------------------------------------------
+// JSONTestSuite
+// ---------------------------------------------------------------------------
+
+fn test_y_array_arraysWithSpaces() -> bool {
+    return yes("[[]   ]")
+}
+
+fn test_y_array_empty_string() -> bool {
+    return yes("[\"\"]")
+}
+
+fn test_y_array_empty() -> bool {
+    return yes("[]")
+}
+
+fn test_y_array_ending_with_newline() -> bool {
+    return yes("[\"a\"]")
+}
+
+fn test_y_array_false() -> bool {
+    return yes("[false]")
+}
+
+fn test_y_array_heterogeneous() -> bool {
+    return yes("[null, 1, \"1\", {}]")
+}
+
+fn test_y_array_null() -> bool {
+    return yes("[null]")
+}
+
+fn test_y_array_with_1_and_newline() -> bool {
+    return yes("[1\n]")
+}
+
+fn test_y_array_with_leading_space() -> bool {
+    return yes(" [1]")
+}
+
+fn test_y_array_with_several_null() -> bool {
+    return yes("[1,null,null,null,2]")
+}
+
+fn test_y_array_with_trailing_space() -> bool {
+    return yes("[2] ")
+}
+
+fn test_y_number() -> bool {
+    return yes("[123e65]")
+}
+
+fn test_y_number_0e_plus_1() -> bool {
+    return yes("[0e+1]")
+}
+
+fn test_y_number_0e1() -> bool {
+    return yes("[0e1]")
+}
+
+fn test_y_number_after_space() -> bool {
+    return yes("[ 4]")
+}
+
+fn test_y_number_double_close_to_zero() -> bool {
+    return yes("[-0.000000000000000000000000000000000000000000000000000000000000000000000000000001]")
+}
+
+fn test_y_number_int_with_exp() -> bool {
+    return yes("[20e1]")
+}
+
+fn test_y_number_minus_zero() -> bool {
+    return yes("[-0]")
+}
+
+fn test_y_number_negative_int() -> bool {
+    return yes("[-123]")
+}
+
+fn test_y_number_negative_one() -> bool {
+    return yes("[-1]")
+}
+
+fn test_y_number_negative_zero() -> bool {
+    return yes("[-0]")
+}
+
+fn test_y_number_real_capital_e() -> bool {
+    return yes("[1E22]")
+}
+
+fn test_y_number_real_capital_e_neg_exp() -> bool {
+    return yes("[1E-2]")
+}
+
+fn test_y_number_real_capital_e_pos_exp() -> bool {
+    return yes("[1E+2]")
+}
+
+fn test_y_number_real_exponent() -> bool {
+    return yes("[123e45]")
+}
+
+fn test_y_number_real_fraction_exponent() -> bool {
+    return yes("[123.456e78]")
+}
+
+fn test_y_number_real_neg_exp() -> bool {
+    return yes("[1e-2]")
+}
+
+fn test_y_number_real_pos_exponent() -> bool {
+    return yes("[1e+2]")
+}
+
+fn test_y_number_simple_int() -> bool {
+    return yes("[123]")
+}
+
+fn test_y_number_simple_real() -> bool {
+    return yes("[123.456789]")
+}
+
+fn test_y_object() -> bool {
+    return yes("{\"asd\":\"sdf\", \"dfg\":\"fgh\"}")
+}
+
+fn test_y_object_basic() -> bool {
+    return yes("{\"asd\":\"sdf\"}")
+}
+
+fn test_y_object_duplicated_key() -> bool {
+    return yes("{\"a\":\"b\",\"a\":\"c\"}")
+}
+
+fn test_y_object_duplicated_key_and_value() -> bool {
+    return yes("{\"a\":\"b\",\"a\":\"b\"}")
+}
+
+fn test_y_object_empty() -> bool {
+    return yes("{}")
+}
+
+fn test_y_object_empty_key() -> bool {
+    return yes("{\"\":0}")
+}
+
+fn test_y_object_escaped_null_in_key() -> bool {
+    return yes("{\"foo\\u0000bar\": 42}")
+}
+
+fn test_y_object_extreme_numbers() -> bool {
+    return yes("{ \"min\": -1.0e+28, \"max\": 1.0e+28 }")
+}
+
+fn test_y_object_long_strings() -> bool {
+    return yes("{\"x\":[{\"id\": \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}], \"id\": \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}")
+}
+
+fn test_y_object_simple() -> bool {
+    return yes("{\"a\":[]}")
+}
+
+fn test_y_object_string_unicode() -> bool {
+    return yes("{\"title\":\"\\u041f\\u043e\\u043b\\u0442\\u043e\\u0440\\u0430 \\u0417\\u0435\\u043c\\u043b\\u0435\\u043a\\u043e\\u043f\\u0430\" }")
+}
+
+fn test_y_object_with_newlines() -> bool {
+    return yes("{\n\"a\": \"b\"\n}")
+}
+
+fn test_y_string_1_2_3_bytes_UTF_8_sequences() -> bool {
+    return yes("[\"\\u0060\\u012a\\u12AB\"]")
+}
+
+fn test_y_string_accepted_surrogate_pair() -> bool {
+    return yes("[\"\\uD801\\udc37\"]")
+}
+
+fn test_y_string_accepted_surrogate_pairs() -> bool {
+    return yes("[\"\\ud83d\\ude39\\ud83d\\udc8d\"]")
+}
+
+fn test_y_string_allowed_escapes() -> bool {
+    return yes("[\"\\\"\\\\\\/\\b\\f\\n\\r\\t\"]")
+}
+
+fn test_y_string_backslash_and_u_escaped_zero() -> bool {
+    return yes("[\"\\\\u0000\"]")
+}
+
+fn test_y_string_backslash_doublequotes() -> bool {
+    return yes("[\"\\\"\"]")
+}
+
+fn test_y_string_comments() -> bool {
+    return yes("[\"a/*b*/c/*d//e\"]")
+}
+
+fn test_y_string_double_escape_a() -> bool {
+    return yes("[\"\\\\a\"]")
+}
+
+fn test_y_string_double_escape_n() -> bool {
+    return yes("[\"\\\\n\"]")
+}
+
+fn test_y_string_escaped_control_character() -> bool {
+    return yes("[\"\\u0012\"]")
+}
+
+fn test_y_string_escaped_noncharacter() -> bool {
+    return yes("[\"\\uFFFF\"]")
+}
+
+fn test_y_string_in_array() -> bool {
+    return yes("[\"asd\"]")
+}
+
+fn test_y_string_in_array_with_leading_space() -> bool {
+    return yes("[ \"asd\"]")
+}
+
+fn test_y_string_last_surrogates_1_and_2() -> bool {
+    return yes("[\"\\uDBFF\\uDFFF\"]")
+}
+
+fn test_y_string_nbsp_uescaped() -> bool {
+    return yes("[\"new\\u00A0line\"]")
+}
+
+// The bytes: ["\xf4\x8f\xbf\xbf"]
+fn test_y_string_nonCharacterInUTF_8_U_plus_10FFFF() -> bool {
+    return yes_hex("5b22f48fbfbf225d")
+}
+
+// The bytes: ["\xef\xbf\xbf"]
+fn test_y_string_nonCharacterInUTF_8_U_plus_FFFF() -> bool {
+    return yes_hex("5b22efbfbf225d")
+}
+
+fn test_y_string_null_escape() -> bool {
+    return yes("[\"\\u0000\"]")
+}
+
+fn test_y_string_one_byte_utf_8() -> bool {
+    return yes("[\"\\u002c\"]")
+}
+
+// The bytes: ["\xcf\x80"]
+fn test_y_string_pi() -> bool {
+    return yes_hex("5b22cf80225d")
+}
+
+// The bytes: ["\xf0\x9b\xbf\xbf"]
+fn test_y_string_reservedCharacterInUTF_8_U_plus_1BFFF() -> bool {
+    return yes_hex("5b22f09bbfbf225d")
+}
+
+fn test_y_string_simple_ascii() -> bool {
+    return yes("[\"asd \"]")
+}
+
+fn test_y_string_space() -> bool {
+    return yes("\" \"")
+}
+
+fn test_y_string_surrogates_U_plus_1D11E_MUSICAL_SYMBOL_G_CLEF() -> bool {
+    return yes("[\"\\uD834\\uDd1e\"]")
+}
+
+fn test_y_string_three_byte_utf_8() -> bool {
+    return yes("[\"\\u0821\"]")
+}
+
+fn test_y_string_two_byte_utf_8() -> bool {
+    return yes("[\"\\u0123\"]")
+}
+
+// The bytes: ["\xe2\x80\xa8"]
+fn test_y_string_u_plus_2028_line_sep() -> bool {
+    return yes_hex("5b22e280a8225d")
+}
+
+// The bytes: ["\xe2\x80\xa9"]
+fn test_y_string_u_plus_2029_par_sep() -> bool {
+    return yes_hex("5b22e280a9225d")
+}
+
+fn test_y_string_uEscape() -> bool {
+    return yes("[\"\\u0061\\u30af\\u30EA\\u30b9\"]")
+}
+
+fn test_y_string_uescaped_newline() -> bool {
+    return yes("[\"new\\u000Aline\"]")
+}
+
+// The bytes: ["\x7f"]
+fn test_y_string_unescaped_char_delete() -> bool {
+    return yes_hex("5b227f225d")
+}
+
+fn test_y_string_unicode() -> bool {
+    return yes("[\"\\uA66D\"]")
+}
+
+fn test_y_string_unicodeEscapedBackslash() -> bool {
+    return yes("[\"\\u005C\"]")
+}
+
+// The bytes: ["\xe2\x8d\x82\xe3\x88\xb4\xe2\x8d\x82"]
+fn test_y_string_unicode_2() -> bool {
+    return yes_hex("5b22e28d82e388b4e28d82225d")
+}
+
+fn test_y_string_unicode_U_plus_10FFFE_nonchar() -> bool {
+    return yes("[\"\\uDBFF\\uDFFE\"]")
+}
+
+fn test_y_string_unicode_U_plus_1FFFE_nonchar() -> bool {
+    return yes("[\"\\uD83F\\uDFFE\"]")
+}
+
+fn test_y_string_unicode_U_plus_200B_ZERO_WIDTH_SPACE() -> bool {
+    return yes("[\"\\u200B\"]")
+}
+
+fn test_y_string_unicode_U_plus_2064_invisible_plus() -> bool {
+    return yes("[\"\\u2064\"]")
+}
+
+fn test_y_string_unicode_U_plus_FDD0_nonchar() -> bool {
+    return yes("[\"\\uFDD0\"]")
+}
+
+fn test_y_string_unicode_U_plus_FFFE_nonchar() -> bool {
+    return yes("[\"\\uFFFE\"]")
+}
+
+fn test_y_string_unicode_escaped_double_quote() -> bool {
+    return yes("[\"\\u0022\"]")
+}
+
+// The bytes: ["\xe2\x82\xac\xf0\x9d\x84\x9e"]
+fn test_y_string_utf8() -> bool {
+    return yes_hex("5b22e282acf09d849e225d")
+}
+
+// The bytes: ["a\x7fa"]
+fn test_y_string_with_del_character() -> bool {
+    return yes_hex("5b22617f61225d")
+}
+
+fn test_y_structure_lonely_false() -> bool {
+    return yes("false")
+}
+
+fn test_y_structure_lonely_int() -> bool {
+    return yes("42")
+}
+
+fn test_y_structure_lonely_negative_real() -> bool {
+    return yes("-0.1")
+}
+
+fn test_y_structure_lonely_null() -> bool {
+    return yes("null")
+}
+
+fn test_y_structure_lonely_string() -> bool {
+    return yes("\"asd\"")
+}
+
+fn test_y_structure_lonely_true() -> bool {
+    return yes("true")
+}
+
+fn test_y_structure_string_empty() -> bool {
+    return yes("\"\"")
+}
+
+fn test_y_structure_trailing_newline() -> bool {
+    return yes("[\"a\"]\n")
+}
+
+fn test_y_structure_true_in_array() -> bool {
+    return yes("[true]")
+}
+
+fn test_y_structure_whitespace_array() -> bool {
+    return yes(" [] ")
+}
+
+fn test_n_array_1_true_without_comma() -> bool {
+    return no("[1 true]", ErrorKind::ExpectedCommaOrEnd, 3)
+}
+
+// The bytes: [a\xe5]
+fn test_n_array_a_invalid_utf8() -> bool {
+    return no_hex("5b61e55d", ErrorKind::UnexpectedCharacter, 1)
+}
+
+fn test_n_array_colon_instead_of_comma() -> bool {
+    return no("[\"\": 1]", ErrorKind::ExpectedCommaOrEnd, 3)
+}
+
+fn test_n_array_comma_after_close() -> bool {
+    return no("[\"\"],", ErrorKind::TrailingCharacters, 4)
+}
+
+fn test_n_array_comma_and_number() -> bool {
+    return no("[,1]", ErrorKind::UnexpectedCharacter, 1)
+}
+
+fn test_n_array_double_comma() -> bool {
+    return no("[1,,2]", ErrorKind::UnexpectedCharacter, 3)
+}
+
+fn test_n_array_double_extra_comma() -> bool {
+    return no("[\"x\",,]", ErrorKind::UnexpectedCharacter, 5)
+}
+
+fn test_n_array_extra_close() -> bool {
+    return no("[\"x\"]]", ErrorKind::TrailingCharacters, 5)
+}
+
+fn test_n_array_extra_comma() -> bool {
+    return no("[\"\",]", ErrorKind::TrailingComma, 4)
+}
+
+fn test_n_array_incomplete() -> bool {
+    return no("[\"x\"", ErrorKind::UnexpectedEnd, 4)
+}
+
+fn test_n_array_incomplete_invalid_value() -> bool {
+    return no("[x", ErrorKind::UnexpectedCharacter, 1)
+}
+
+fn test_n_array_inner_array_no_comma() -> bool {
+    return no("[3[4]]", ErrorKind::ExpectedCommaOrEnd, 2)
+}
+
+// The bytes: [\xff]
+fn test_n_array_invalid_utf8() -> bool {
+    return no_hex("5bff5d", ErrorKind::InvalidUtf8, 1)
+}
+
+fn test_n_array_items_separated_by_semicolon() -> bool {
+    return no("[1:2]", ErrorKind::ExpectedCommaOrEnd, 2)
+}
+
+fn test_n_array_just_comma() -> bool {
+    return no("[,]", ErrorKind::UnexpectedCharacter, 1)
+}
+
+fn test_n_array_just_minus() -> bool {
+    return no("[-]", ErrorKind::InvalidNumber, 2)
+}
+
+fn test_n_array_missing_value() -> bool {
+    return no("[   , \"\"]", ErrorKind::UnexpectedCharacter, 4)
+}
+
+fn test_n_array_newlines_unclosed() -> bool {
+    return no("[\"a\",\n4\n,1,", ErrorKind::UnexpectedEnd, 11)
+}
+
+fn test_n_array_number_and_comma() -> bool {
+    return no("[1,]", ErrorKind::TrailingComma, 3)
+}
+
+fn test_n_array_number_and_several_commas() -> bool {
+    return no("[1,,]", ErrorKind::UnexpectedCharacter, 3)
+}
+
+// The bytes: ["\x0ba"\f]
+fn test_n_array_spaces_vertical_tab_formfeed() -> bool {
+    return no_hex("5b220b61225c665d", ErrorKind::ControlCharacter, 2)
+}
+
+fn test_n_array_star_inside() -> bool {
+    return no("[*]", ErrorKind::UnexpectedCharacter, 1)
+}
+
+fn test_n_array_unclosed() -> bool {
+    return no("[\"\"", ErrorKind::UnexpectedEnd, 3)
+}
+
+fn test_n_array_unclosed_trailing_comma() -> bool {
+    return no("[1,", ErrorKind::UnexpectedEnd, 3)
+}
+
+fn test_n_array_unclosed_with_new_lines() -> bool {
+    return no("[1,\n1\n,1", ErrorKind::UnexpectedEnd, 8)
+}
+
+fn test_n_array_unclosed_with_object_inside() -> bool {
+    return no("[{}", ErrorKind::UnexpectedEnd, 3)
+}
+
+fn test_n_incomplete_false() -> bool {
+    return no("[fals]", ErrorKind::InvalidLiteral, 1)
+}
+
+fn test_n_incomplete_null() -> bool {
+    return no("[nul]", ErrorKind::InvalidLiteral, 1)
+}
+
+fn test_n_incomplete_true() -> bool {
+    return no("[tru]", ErrorKind::InvalidLiteral, 1)
+}
+
+// The bytes: 123\x00
+fn test_n_multidigit_number_then_00() -> bool {
+    return no_hex("31323300", ErrorKind::TrailingCharacters, 3)
+}
+
+fn test_n_number_plus_plus() -> bool {
+    return no("[++1234]", ErrorKind::UnexpectedCharacter, 1)
+}
+
+fn test_n_number_plus_1() -> bool {
+    return no("[+1]", ErrorKind::UnexpectedCharacter, 1)
+}
+
+fn test_n_number_plus_Inf() -> bool {
+    return no("[+Inf]", ErrorKind::UnexpectedCharacter, 1)
+}
+
+fn test_n_number_minus_01() -> bool {
+    return no("[-01]", ErrorKind::InvalidNumber, 3)
+}
+
+fn test_n_number_minus_1_0_dot() -> bool {
+    return no("[-1.0.]", ErrorKind::InvalidNumber, 5)
+}
+
+fn test_n_number_minus_2_dot() -> bool {
+    return no("[-2.]", ErrorKind::InvalidNumber, 4)
+}
+
+fn test_n_number_minus_NaN() -> bool {
+    return no("[-NaN]", ErrorKind::InvalidNumber, 2)
+}
+
+fn test_n_number_dot_1() -> bool {
+    return no("[.-1]", ErrorKind::UnexpectedCharacter, 1)
+}
+
+fn test_n_number_2e_3() -> bool {
+    return no("[.2e-3]", ErrorKind::UnexpectedCharacter, 1)
+}
+
+fn test_n_number_0_1_2() -> bool {
+    return no("[0.1.2]", ErrorKind::InvalidNumber, 4)
+}
+
+fn test_n_number_0_3e_plus() -> bool {
+    return no("[0.3e+]", ErrorKind::InvalidNumber, 6)
+}
+
+fn test_n_number_0_3e() -> bool {
+    return no("[0.3e]", ErrorKind::InvalidNumber, 5)
+}
+
+fn test_n_number_0_e1() -> bool {
+    return no("[0.e1]", ErrorKind::InvalidNumber, 3)
+}
+
+fn test_n_number_0_capital_E_plus() -> bool {
+    return no("[0E+]", ErrorKind::InvalidNumber, 4)
+}
+
+fn test_n_number_0_capital_E() -> bool {
+    return no("[0E]", ErrorKind::InvalidNumber, 3)
+}
+
+fn test_n_number_0e_plus() -> bool {
+    return no("[0e+]", ErrorKind::InvalidNumber, 4)
+}
+
+fn test_n_number_0e() -> bool {
+    return no("[0e]", ErrorKind::InvalidNumber, 3)
+}
+
+fn test_n_number_1_0e_plus() -> bool {
+    return no("[1.0e+]", ErrorKind::InvalidNumber, 6)
+}
+
+fn test_n_number_1_0e_minus() -> bool {
+    return no("[1.0e-]", ErrorKind::InvalidNumber, 6)
+}
+
+fn test_n_number_1_0e() -> bool {
+    return no("[1.0e]", ErrorKind::InvalidNumber, 5)
+}
+
+fn test_n_number_1_000() -> bool {
+    return no("[1 000.0]", ErrorKind::ExpectedCommaOrEnd, 3)
+}
+
+fn test_n_number_1eE2() -> bool {
+    return no("[1eE2]", ErrorKind::InvalidNumber, 3)
+}
+
+fn test_n_number_2_e_plus_3() -> bool {
+    return no("[2.e+3]", ErrorKind::InvalidNumber, 3)
+}
+
+fn test_n_number_2_e_3() -> bool {
+    return no("[2.e-3]", ErrorKind::InvalidNumber, 3)
+}
+
+fn test_n_number_2_e3() -> bool {
+    return no("[2.e3]", ErrorKind::InvalidNumber, 3)
+}
+
+fn test_n_number_9_e_plus() -> bool {
+    return no("[9.e+]", ErrorKind::InvalidNumber, 3)
+}
+
+fn test_n_number_Inf() -> bool {
+    return no("[Inf]", ErrorKind::UnexpectedCharacter, 1)
+}
+
+fn test_n_number_NaN() -> bool {
+    return no("[NaN]", ErrorKind::UnexpectedCharacter, 1)
+}
+
+// The bytes: [\xef\xbc\x91]
+fn test_n_number_U_plus_FF11_fullwidth_digit_one() -> bool {
+    return no_hex("5befbc915d", ErrorKind::UnexpectedCharacter, 1)
+}
+
+fn test_n_number_expression() -> bool {
+    return no("[1+2]", ErrorKind::InvalidNumber, 2)
+}
+
+fn test_n_number_hex_1_digit() -> bool {
+    return no("[0x1]", ErrorKind::InvalidNumber, 2)
+}
+
+fn test_n_number_hex_2_digits() -> bool {
+    return no("[0x42]", ErrorKind::InvalidNumber, 2)
+}
+
+fn test_n_number_infinity() -> bool {
+    return no("[Infinity]", ErrorKind::UnexpectedCharacter, 1)
+}
+
+fn test_n_number_invalid_plus_minus() -> bool {
+    return no("[0e+-1]", ErrorKind::InvalidNumber, 4)
+}
+
+fn test_n_number_invalid_negative_real() -> bool {
+    return no("[-123.123foo]", ErrorKind::InvalidNumber, 9)
+}
+
+// The bytes: [123\xe5]
+fn test_n_number_invalid_utf_8_in_bigger_int() -> bool {
+    return no_hex("5b313233e55d", ErrorKind::InvalidUtf8, 4)
+}
+
+// The bytes: [1e1\xe5]
+fn test_n_number_invalid_utf_8_in_exponent() -> bool {
+    return no_hex("5b316531e55d", ErrorKind::InvalidUtf8, 4)
+}
+
+// The bytes: [0\xe5]\n
+fn test_n_number_invalid_utf_8_in_int() -> bool {
+    return no_hex("5b30e55d0a", ErrorKind::InvalidUtf8, 2)
+}
+
+fn test_n_number_minus_infinity() -> bool {
+    return no("[-Infinity]", ErrorKind::InvalidNumber, 2)
+}
+
+fn test_n_number_minus_sign_with_trailing_garbage() -> bool {
+    return no("[-foo]", ErrorKind::InvalidNumber, 2)
+}
+
+fn test_n_number_minus_space_1() -> bool {
+    return no("[- 1]", ErrorKind::InvalidNumber, 2)
+}
+
+fn test_n_number_neg_int_starting_with_zero() -> bool {
+    return no("[-012]", ErrorKind::InvalidNumber, 3)
+}
+
+fn test_n_number_neg_real_without_int_part() -> bool {
+    return no("[-.123]", ErrorKind::InvalidNumber, 2)
+}
+
+fn test_n_number_neg_with_garbage_at_end() -> bool {
+    return no("[-1x]", ErrorKind::InvalidNumber, 3)
+}
+
+fn test_n_number_real_garbage_after_e() -> bool {
+    return no("[1ea]", ErrorKind::InvalidNumber, 3)
+}
+
+// The bytes: [1e\xe5]
+fn test_n_number_real_with_invalid_utf8_after_e() -> bool {
+    return no_hex("5b3165e55d", ErrorKind::InvalidUtf8, 3)
+}
+
+fn test_n_number_real_without_fractional_part() -> bool {
+    return no("[1.]", ErrorKind::InvalidNumber, 3)
+}
+
+fn test_n_number_starting_with_dot() -> bool {
+    return no("[.123]", ErrorKind::UnexpectedCharacter, 1)
+}
+
+fn test_n_number_with_alpha() -> bool {
+    return no("[1.2a-3]", ErrorKind::InvalidNumber, 4)
+}
+
+fn test_n_number_with_alpha_char() -> bool {
+    return no("[1.8011670033376514H-308]", ErrorKind::InvalidNumber, 19)
+}
+
+fn test_n_number_with_leading_zero() -> bool {
+    return no("[012]", ErrorKind::InvalidNumber, 2)
+}
+
+fn test_n_object_bad_value() -> bool {
+    return no("[\"x\", truth]", ErrorKind::InvalidLiteral, 6)
+}
+
+fn test_n_object_bracket_key() -> bool {
+    return no("{[: \"x\"}\n", ErrorKind::ExpectedKey, 1)
+}
+
+fn test_n_object_comma_instead_of_colon() -> bool {
+    return no("{\"x\", null}", ErrorKind::ExpectedColon, 4)
+}
+
+fn test_n_object_double_colon() -> bool {
+    return no("{\"x\"::\"b\"}", ErrorKind::UnexpectedCharacter, 5)
+}
+
+// The bytes: {\xf0\x9f\x87\xa8\xf0\x9f\x87\xad}
+fn test_n_object_emoji() -> bool {
+    return no_hex("7bf09f87a8f09f87ad7d", ErrorKind::ExpectedKey, 1)
+}
+
+fn test_n_object_garbage_at_end() -> bool {
+    return no("{\"a\":\"a\" 123}", ErrorKind::ExpectedCommaOrEnd, 9)
+}
+
+fn test_n_object_key_with_single_quotes() -> bool {
+    return no("{key: 'value'}", ErrorKind::ExpectedKey, 1)
+}
+
+// The bytes: {"\xb9":"0",}
+fn test_n_object_lone_continuation_byte_in_key_and_trailing_comma() -> bool {
+    return no_hex("7b22b9223a2230222c7d", ErrorKind::InvalidUtf8, 2)
+}
+
+fn test_n_object_missing_colon() -> bool {
+    return no("{\"a\" b}", ErrorKind::ExpectedColon, 5)
+}
+
+fn test_n_object_missing_key() -> bool {
+    return no("{:\"b\"}", ErrorKind::ExpectedKey, 1)
+}
+
+fn test_n_object_missing_semicolon() -> bool {
+    return no("{\"a\" \"b\"}", ErrorKind::ExpectedColon, 5)
+}
+
+fn test_n_object_missing_value() -> bool {
+    return no("{\"a\":", ErrorKind::UnexpectedEnd, 5)
+}
+
+fn test_n_object_no_colon() -> bool {
+    return no("{\"a\"", ErrorKind::UnexpectedEnd, 4)
+}
+
+fn test_n_object_non_string_key() -> bool {
+    return no("{1:1}", ErrorKind::ExpectedKey, 1)
+}
+
+fn test_n_object_non_string_key_but_huge_number_instead() -> bool {
+    return no("{9999E9999:1}", ErrorKind::ExpectedKey, 1)
+}
+
+fn test_n_object_repeated_null_null() -> bool {
+    return no("{null:null,null:null}", ErrorKind::ExpectedKey, 1)
+}
+
+fn test_n_object_several_trailing_commas() -> bool {
+    return no("{\"id\":0,,,,,}", ErrorKind::ExpectedKey, 8)
+}
+
+fn test_n_object_single_quote() -> bool {
+    return no("{'a':0}", ErrorKind::ExpectedKey, 1)
+}
+
+fn test_n_object_trailing_comma() -> bool {
+    return no("{\"id\":0,}", ErrorKind::TrailingComma, 8)
+}
+
+fn test_n_object_trailing_comment() -> bool {
+    return no("{\"a\":\"b\"}/**/", ErrorKind::TrailingCharacters, 9)
+}
+
+fn test_n_object_trailing_comment_open() -> bool {
+    return no("{\"a\":\"b\"}/**//", ErrorKind::TrailingCharacters, 9)
+}
+
+fn test_n_object_trailing_comment_slash_open() -> bool {
+    return no("{\"a\":\"b\"}//", ErrorKind::TrailingCharacters, 9)
+}
+
+fn test_n_object_trailing_comment_slash_open_incomplete() -> bool {
+    return no("{\"a\":\"b\"}/", ErrorKind::TrailingCharacters, 9)
+}
+
+fn test_n_object_two_commas_in_a_row() -> bool {
+    return no("{\"a\":\"b\",,\"c\":\"d\"}", ErrorKind::ExpectedKey, 9)
+}
+
+fn test_n_object_unquoted_key() -> bool {
+    return no("{a: \"b\"}", ErrorKind::ExpectedKey, 1)
+}
+
+fn test_n_object_unterminated_value() -> bool {
+    return no("{\"a\":\"a", ErrorKind::UnterminatedString, 5)
+}
+
+fn test_n_object_with_single_string() -> bool {
+    return no("{ \"foo\" : \"bar\", \"a\" }", ErrorKind::ExpectedColon, 21)
+}
+
+fn test_n_object_with_trailing_garbage() -> bool {
+    return no("{\"a\":\"b\"}#", ErrorKind::TrailingCharacters, 9)
+}
+
+fn test_n_single_space() -> bool {
+    return no(" ", ErrorKind::UnexpectedEnd, 1)
+}
+
+fn test_n_string_1_surrogate_then_escape() -> bool {
+    return no("[\"\\uD800\\\"]", ErrorKind::LoneSurrogate, 2)
+}
+
+fn test_n_string_1_surrogate_then_escape_u() -> bool {
+    return no("[\"\\uD800\\u\"]", ErrorKind::LoneSurrogate, 2)
+}
+
+fn test_n_string_1_surrogate_then_escape_u1() -> bool {
+    return no("[\"\\uD800\\u1\"]", ErrorKind::LoneSurrogate, 2)
+}
+
+fn test_n_string_1_surrogate_then_escape_u1x() -> bool {
+    return no("[\"\\uD800\\u1x\"]", ErrorKind::LoneSurrogate, 2)
+}
+
+// The bytes: [\xc3\xa9]
+fn test_n_string_accentuated_char_no_quotes() -> bool {
+    return no_hex("5bc3a95d", ErrorKind::UnexpectedCharacter, 1)
+}
+
+// The bytes: ["\\x00"]
+fn test_n_string_backslash_00() -> bool {
+    return no_hex("5b225c00225d", ErrorKind::InvalidEscape, 2)
+}
+
+fn test_n_string_escape_x() -> bool {
+    return no("[\"\\x00\"]", ErrorKind::InvalidEscape, 2)
+}
+
+fn test_n_string_escaped_backslash_bad() -> bool {
+    return no("[\"\\\\\\\"]", ErrorKind::UnterminatedString, 1)
+}
+
+fn test_n_string_escaped_ctrl_char_tab() -> bool {
+    return no("[\"\\\t\"]", ErrorKind::InvalidEscape, 2)
+}
+
+// The bytes: ["\\xf0\x9f\x8c\x80"]
+fn test_n_string_escaped_emoji() -> bool {
+    return no_hex("5b225cf09f8c80225d", ErrorKind::InvalidEscape, 2)
+}
+
+fn test_n_string_incomplete_escape() -> bool {
+    return no("[\"\\\"]", ErrorKind::UnterminatedString, 1)
+}
+
+fn test_n_string_incomplete_escaped_character() -> bool {
+    return no("[\"\\u00A\"]", ErrorKind::InvalidEscape, 2)
+}
+
+fn test_n_string_incomplete_surrogate() -> bool {
+    return no("[\"\\uD834\\uDd\"]", ErrorKind::LoneSurrogate, 2)
+}
+
+fn test_n_string_incomplete_surrogate_escape_invalid() -> bool {
+    return no("[\"\\uD800\\uD800\\x\"]", ErrorKind::LoneSurrogate, 2)
+}
+
+// The bytes: ["\u\xe5"]
+fn test_n_string_invalid_utf_8_in_escape() -> bool {
+    return no_hex("5b225c75e5225d", ErrorKind::InvalidEscape, 2)
+}
+
+fn test_n_string_invalid_backslash_esc() -> bool {
+    return no("[\"\\a\"]", ErrorKind::InvalidEscape, 2)
+}
+
+fn test_n_string_invalid_unicode_escape() -> bool {
+    return no("[\"\\uqqqq\"]", ErrorKind::InvalidEscape, 2)
+}
+
+// The bytes: ["\\xe5"]
+fn test_n_string_invalid_utf8_after_escape() -> bool {
+    return no_hex("5b225ce5225d", ErrorKind::InvalidEscape, 2)
+}
+
+fn test_n_string_leading_uescaped_thinspace() -> bool {
+    return no("[\\u0020\"asd\"]", ErrorKind::UnexpectedCharacter, 1)
+}
+
+fn test_n_string_no_quotes_with_bad_escape() -> bool {
+    return no("[\\n]", ErrorKind::UnexpectedCharacter, 1)
+}
+
+fn test_n_string_single_doublequote() -> bool {
+    return no("\"", ErrorKind::UnterminatedString, 0)
+}
+
+fn test_n_string_single_quote() -> bool {
+    return no("['single quote']", ErrorKind::UnexpectedCharacter, 1)
+}
+
+fn test_n_string_single_string_no_double_quotes() -> bool {
+    return no("abc", ErrorKind::UnexpectedCharacter, 0)
+}
+
+fn test_n_string_start_escape_unclosed() -> bool {
+    return no("[\"\\", ErrorKind::UnterminatedString, 1)
+}
+
+// The bytes: ["a\x00a"]
+fn test_n_string_unescaped_ctrl_char() -> bool {
+    return no_hex("5b22610061225d", ErrorKind::ControlCharacter, 3)
+}
+
+fn test_n_string_unescaped_newline() -> bool {
+    return no("[\"new\nline\"]", ErrorKind::ControlCharacter, 5)
+}
+
+fn test_n_string_unescaped_tab() -> bool {
+    return no("[\"\t\"]", ErrorKind::ControlCharacter, 2)
+}
+
+fn test_n_string_unicode_CapitalU() -> bool {
+    return no("\"\\UA66D\"", ErrorKind::InvalidEscape, 1)
+}
+
+fn test_n_string_with_trailing_garbage() -> bool {
+    return no("\"\"x", ErrorKind::TrailingCharacters, 2)
+}
+
+fn test_n_structure_100000_opening_arrays() -> bool {
+    let text = repeated("[", 100000)
+    return no_bytes(&text, ErrorKind::TooDeep, 512)
+}
+
+// The bytes: [\xe2\x81\xa0]
+fn test_n_structure_U_plus_2060_word_joined() -> bool {
+    return no_hex("5be281a05d", ErrorKind::UnexpectedCharacter, 1)
+}
+
+// The bytes: \xef\xbb\xbf
+fn test_n_structure_UTF8_BOM_no_data() -> bool {
+    return no_hex("efbbbf", ErrorKind::UnexpectedCharacter, 0)
+}
+
+fn test_n_structure_angle_bracket_dot() -> bool {
+    return no("<.>", ErrorKind::UnexpectedCharacter, 0)
+}
+
+fn test_n_structure_angle_bracket_null() -> bool {
+    return no("[<null>]", ErrorKind::UnexpectedCharacter, 1)
+}
+
+fn test_n_structure_array_trailing_garbage() -> bool {
+    return no("[1]x", ErrorKind::TrailingCharacters, 3)
+}
+
+fn test_n_structure_array_with_extra_array_close() -> bool {
+    return no("[1]]", ErrorKind::TrailingCharacters, 3)
+}
+
+fn test_n_structure_array_with_unclosed_string() -> bool {
+    return no("[\"asd]", ErrorKind::UnterminatedString, 1)
+}
+
+// The bytes: a\xc3\xa5
+fn test_n_structure_ascii_unicode_identifier() -> bool {
+    return no_hex("61c3a5", ErrorKind::UnexpectedCharacter, 0)
+}
+
+fn test_n_structure_capitalized_True() -> bool {
+    return no("[True]", ErrorKind::UnexpectedCharacter, 1)
+}
+
+fn test_n_structure_close_unopened_array() -> bool {
+    return no("1]", ErrorKind::TrailingCharacters, 1)
+}
+
+fn test_n_structure_comma_instead_of_closing_brace() -> bool {
+    return no("{\"x\": true,", ErrorKind::UnexpectedEnd, 11)
+}
+
+fn test_n_structure_double_array() -> bool {
+    return no("[][]", ErrorKind::TrailingCharacters, 2)
+}
+
+fn test_n_structure_end_array() -> bool {
+    return no("]", ErrorKind::UnexpectedCharacter, 0)
+}
+
+// The bytes: \xef\xbb{}
+fn test_n_structure_incomplete_UTF8_BOM() -> bool {
+    return no_hex("efbb7b7d", ErrorKind::InvalidUtf8, 0)
+}
+
+// The bytes: \xe5
+fn test_n_structure_lone_invalid_utf_8() -> bool {
+    return no_hex("e5", ErrorKind::InvalidUtf8, 0)
+}
+
+fn test_n_structure_lone_open_bracket() -> bool {
+    return no("[", ErrorKind::UnexpectedEnd, 1)
+}
+
+fn test_n_structure_no_data() -> bool {
+    return no("", ErrorKind::UnexpectedEnd, 0)
+}
+
+// The bytes: [\x00]
+fn test_n_structure_null_byte_outside_string() -> bool {
+    return no_hex("5b005d", ErrorKind::UnexpectedCharacter, 1)
+}
+
+fn test_n_structure_number_with_trailing_garbage() -> bool {
+    return no("2@", ErrorKind::TrailingCharacters, 1)
+}
+
+fn test_n_structure_object_followed_by_closing_object() -> bool {
+    return no("{}}", ErrorKind::TrailingCharacters, 2)
+}
+
+fn test_n_structure_object_unclosed_no_value() -> bool {
+    return no("{\"\":", ErrorKind::UnexpectedEnd, 4)
+}
+
+fn test_n_structure_object_with_comment() -> bool {
+    return no("{\"a\":/*comment*/\"b\"}", ErrorKind::UnexpectedCharacter, 5)
+}
+
+fn test_n_structure_object_with_trailing_garbage() -> bool {
+    return no("{\"a\": true} \"x\"", ErrorKind::TrailingCharacters, 12)
+}
+
+fn test_n_structure_open_array_apostrophe() -> bool {
+    return no("['", ErrorKind::UnexpectedCharacter, 1)
+}
+
+fn test_n_structure_open_array_comma() -> bool {
+    return no("[,", ErrorKind::UnexpectedCharacter, 1)
+}
+
+fn test_n_structure_open_array_object() -> bool {
+    let text = repeated("[{\"\":", 50000)
+    return no_bytes(&text, ErrorKind::TooDeep, 1280)
+}
+
+fn test_n_structure_open_array_open_object() -> bool {
+    return no("[{", ErrorKind::UnexpectedEnd, 2)
+}
+
+fn test_n_structure_open_array_open_string() -> bool {
+    return no("[\"a", ErrorKind::UnterminatedString, 1)
+}
+
+fn test_n_structure_open_array_string() -> bool {
+    return no("[\"a\"", ErrorKind::UnexpectedEnd, 4)
+}
+
+fn test_n_structure_open_object() -> bool {
+    return no("{", ErrorKind::UnexpectedEnd, 1)
+}
+
+fn test_n_structure_open_object_close_array() -> bool {
+    return no("{]", ErrorKind::ExpectedKey, 1)
+}
+
+fn test_n_structure_open_object_comma() -> bool {
+    return no("{,", ErrorKind::ExpectedKey, 1)
+}
+
+fn test_n_structure_open_object_open_array() -> bool {
+    return no("{[", ErrorKind::ExpectedKey, 1)
+}
+
+fn test_n_structure_open_object_open_string() -> bool {
+    return no("{\"a", ErrorKind::UnterminatedString, 1)
+}
+
+fn test_n_structure_open_object_string_with_apostrophes() -> bool {
+    return no("{'a'", ErrorKind::ExpectedKey, 1)
+}
+
+fn test_n_structure_open_open() -> bool {
+    return no("[\"\\{[\"\\{[\"\\{[\"\\{", ErrorKind::InvalidEscape, 2)
+}
+
+// The bytes: \xe9
+fn test_n_structure_single_eacute() -> bool {
+    return no_hex("e9", ErrorKind::InvalidUtf8, 0)
+}
+
+fn test_n_structure_single_star() -> bool {
+    return no("*", ErrorKind::UnexpectedCharacter, 0)
+}
+
+fn test_n_structure_trailing_hash() -> bool {
+    return no("{\"a\":\"b\"}#{}", ErrorKind::TrailingCharacters, 9)
+}
+
+fn test_n_structure_uescaped_LF_before_string() -> bool {
+    return no("[\\u000A\"\"]", ErrorKind::UnexpectedCharacter, 1)
+}
+
+fn test_n_structure_unclosed_array() -> bool {
+    return no("[1", ErrorKind::UnexpectedEnd, 2)
+}
+
+fn test_n_structure_unclosed_array_partial_null() -> bool {
+    return no("[ false, nul", ErrorKind::UnexpectedEnd, 12)
+}
+
+fn test_n_structure_unclosed_array_unfinished_false() -> bool {
+    return no("[ true, fals", ErrorKind::UnexpectedEnd, 12)
+}
+
+fn test_n_structure_unclosed_array_unfinished_true() -> bool {
+    return no("[ false, tru", ErrorKind::UnexpectedEnd, 12)
+}
+
+fn test_n_structure_unclosed_object() -> bool {
+    return no("{\"asd\":\"asd\"", ErrorKind::UnexpectedEnd, 12)
+}
+
+// The bytes: \xc3\xa5
+fn test_n_structure_unicode_identifier() -> bool {
+    return no_hex("c3a5", ErrorKind::UnexpectedCharacter, 0)
+}
+
+// The bytes: [\xe2\x81\xa0]
+fn test_n_structure_whitespace_U_plus_2060_word_joiner() -> bool {
+    return no_hex("5be281a05d", ErrorKind::UnexpectedCharacter, 1)
+}
+
+// The bytes: [\x0c]
+fn test_n_structure_whitespace_formfeed() -> bool {
+    return no_hex("5b0c5d", ErrorKind::UnexpectedCharacter, 1)
+}
+
+// i_number_double_huge_neg_exp: accepted (underflows to 0.0).
+fn test_i_number_double_huge_neg_exp() -> bool {
+    return yes("[123.456e-789]")
+}
+
+// i_number_huge_exp: rejected (too large for a finite f64).
+fn test_i_number_huge_exp() -> bool {
+    return no("[0.4e00669999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999969999999006]", ErrorKind::NumberOutOfRange, 1)
+}
+
+// i_number_neg_int_huge_exp: rejected (too large for a finite f64).
+fn test_i_number_neg_int_huge_exp() -> bool {
+    return no("[-1e+9999]", ErrorKind::NumberOutOfRange, 1)
+}
+
+// i_number_pos_double_huge_exp: rejected (too large for a finite f64).
+fn test_i_number_pos_double_huge_exp() -> bool {
+    return no("[1.5e+9999]", ErrorKind::NumberOutOfRange, 1)
+}
+
+// i_number_real_neg_overflow: rejected (too large for a finite f64).
+fn test_i_number_real_neg_overflow() -> bool {
+    return no("[-123123e100000]", ErrorKind::NumberOutOfRange, 1)
+}
+
+// i_number_real_pos_overflow: rejected (too large for a finite f64).
+fn test_i_number_real_pos_overflow() -> bool {
+    return no("[123123e100000]", ErrorKind::NumberOutOfRange, 1)
+}
+
+// i_number_real_underflow: accepted (underflows to 0.0).
+fn test_i_number_real_underflow() -> bool {
+    return yes("[123e-10000000]")
+}
+
+// i_number_too_big_neg_int: accepted (a Float; the digits are kept).
+fn test_i_number_too_big_neg_int() -> bool {
+    return yes("[-123123123123123123123123123123]")
+}
+
+// i_number_too_big_pos_int: accepted (a Float; the digits are kept).
+fn test_i_number_too_big_pos_int() -> bool {
+    return yes("[100000000000000000000]")
+}
+
+// i_number_very_big_negative_int: accepted (a Float; the digits are kept).
+fn test_i_number_very_big_negative_int() -> bool {
+    return yes("[-237462374673276894279832749832423479823246327846]")
+}
+
+// i_object_key_lone_2nd_surrogate: rejected (lone surrogate escape).
+fn test_i_object_key_lone_2nd_surrogate() -> bool {
+    return no("{\"\\uDFAA\":0}", ErrorKind::LoneSurrogate, 2)
+}
+
+// i_string_1st_surrogate_but_2nd_missing: rejected (lone surrogate escape).
+fn test_i_string_1st_surrogate_but_2nd_missing() -> bool {
+    return no("[\"\\uDADA\"]", ErrorKind::LoneSurrogate, 2)
+}
+
+// i_string_1st_valid_surrogate_2nd_invalid: rejected (lone surrogate escape).
+fn test_i_string_1st_valid_surrogate_2nd_invalid() -> bool {
+    return no("[\"\\uD888\\u1234\"]", ErrorKind::LoneSurrogate, 2)
+}
+
+// i_string_UTF-16LE_with_BOM: rejected (not UTF-8).
+// The bytes: \xff\xfe[\x00"\x00\xe9\x00"\x00]\x00
+fn test_i_string_UTF_16LE_with_BOM() -> bool {
+    return no_hex("fffe5b002200e90022005d00", ErrorKind::InvalidUtf8, 0)
+}
+
+// i_string_UTF-8_invalid_sequence: rejected (invalid UTF-8).
+// The bytes: ["\xe6\x97\xa5\xd1\x88\xfa"]
+fn test_i_string_UTF_8_invalid_sequence() -> bool {
+    return no_hex("5b22e697a5d188fa225d", ErrorKind::InvalidUtf8, 7)
+}
+
+// i_string_UTF8_surrogate_U+D800: rejected (a surrogate encoded as UTF-8 is invalid UTF-8).
+// The bytes: ["\xed\xa0\x80"]
+fn test_i_string_UTF8_surrogate_U_plus_D800() -> bool {
+    return no_hex("5b22eda080225d", ErrorKind::InvalidUtf8, 2)
+}
+
+// i_string_incomplete_surrogate_and_escape_valid: rejected (lone surrogate escape).
+fn test_i_string_incomplete_surrogate_and_escape_valid() -> bool {
+    return no("[\"\\uD800\\n\"]", ErrorKind::LoneSurrogate, 2)
+}
+
+// i_string_incomplete_surrogate_pair: rejected (lone surrogate escape).
+fn test_i_string_incomplete_surrogate_pair() -> bool {
+    return no("[\"\\uDd1ea\"]", ErrorKind::LoneSurrogate, 2)
+}
+
+// i_string_incomplete_surrogates_escape_valid: rejected (lone surrogate escape).
+fn test_i_string_incomplete_surrogates_escape_valid() -> bool {
+    return no("[\"\\uD800\\uD800\\n\"]", ErrorKind::LoneSurrogate, 2)
+}
+
+// i_string_invalid_lonely_surrogate: rejected (lone surrogate escape).
+fn test_i_string_invalid_lonely_surrogate() -> bool {
+    return no("[\"\\ud800\"]", ErrorKind::LoneSurrogate, 2)
+}
+
+// i_string_invalid_surrogate: rejected (lone surrogate escape).
+fn test_i_string_invalid_surrogate() -> bool {
+    return no("[\"\\ud800abc\"]", ErrorKind::LoneSurrogate, 2)
+}
+
+// i_string_invalid_utf-8: rejected (invalid UTF-8).
+// The bytes: ["\xff"]
+fn test_i_string_invalid_utf_8() -> bool {
+    return no_hex("5b22ff225d", ErrorKind::InvalidUtf8, 2)
+}
+
+// i_string_inverted_surrogates_U+1D11E: rejected (lone surrogate escape).
+fn test_i_string_inverted_surrogates_U_plus_1D11E() -> bool {
+    return no("[\"\\uDd1e\\uD834\"]", ErrorKind::LoneSurrogate, 2)
+}
+
+// i_string_iso_latin_1: rejected (invalid UTF-8).
+// The bytes: ["\xe9"]
+fn test_i_string_iso_latin_1() -> bool {
+    return no_hex("5b22e9225d", ErrorKind::InvalidUtf8, 2)
+}
+
+// i_string_lone_second_surrogate: rejected (lone surrogate escape).
+fn test_i_string_lone_second_surrogate() -> bool {
+    return no("[\"\\uDFAA\"]", ErrorKind::LoneSurrogate, 2)
+}
+
+// i_string_lone_utf8_continuation_byte: rejected (invalid UTF-8).
+// The bytes: ["\x81"]
+fn test_i_string_lone_utf8_continuation_byte() -> bool {
+    return no_hex("5b2281225d", ErrorKind::InvalidUtf8, 2)
+}
+
+// i_string_not_in_unicode_range: rejected (above U+10FFFF).
+// The bytes: ["\xf4\xbf\xbf\xbf"]
+fn test_i_string_not_in_unicode_range() -> bool {
+    return no_hex("5b22f4bfbfbf225d", ErrorKind::InvalidUtf8, 2)
+}
+
+// i_string_overlong_sequence_2_bytes: rejected (overlong UTF-8).
+// The bytes: ["\xc0\xaf"]
+fn test_i_string_overlong_sequence_2_bytes() -> bool {
+    return no_hex("5b22c0af225d", ErrorKind::InvalidUtf8, 2)
+}
+
+// i_string_overlong_sequence_6_bytes: rejected (invalid UTF-8).
+// The bytes: ["\xfc\x83\xbf\xbf\xbf\xbf"]
+fn test_i_string_overlong_sequence_6_bytes() -> bool {
+    return no_hex("5b22fc83bfbfbfbf225d", ErrorKind::InvalidUtf8, 2)
+}
+
+// i_string_overlong_sequence_6_bytes_null: rejected (invalid UTF-8).
+// The bytes: ["\xfc\x80\x80\x80\x80\x80"]
+fn test_i_string_overlong_sequence_6_bytes_null() -> bool {
+    return no_hex("5b22fc8080808080225d", ErrorKind::InvalidUtf8, 2)
+}
+
+// i_string_truncated-utf-8: rejected (invalid UTF-8).
+// The bytes: ["\xe0\xff"]
+fn test_i_string_truncated_utf_8() -> bool {
+    return no_hex("5b22e0ff225d", ErrorKind::InvalidUtf8, 2)
+}
+
+// i_string_utf16BE_no_BOM: rejected (not UTF-8).
+// The bytes: \x00[\x00"\x00\xe9\x00"\x00]
+fn test_i_string_utf16BE_no_BOM() -> bool {
+    return no_hex("005b002200e90022005d", ErrorKind::UnexpectedCharacter, 0)
+}
+
+// i_string_utf16LE_no_BOM: rejected (not UTF-8).
+// The bytes: [\x00"\x00\xe9\x00"\x00]\x00
+fn test_i_string_utf16LE_no_BOM() -> bool {
+    return no_hex("5b002200e90022005d00", ErrorKind::UnexpectedCharacter, 1)
+}
+
+// i_structure_500_nested_arrays: accepted (within the default depth limit of 512).
+fn test_i_structure_500_nested_arrays() -> bool {
+    let text = nested_arrays(500)
+    return yes_bytes(&text)
+}
+
+// i_structure_UTF-8_BOM_empty_object: rejected (a byte order mark is rejected unless allow_bom is set).
+// The bytes: \xef\xbb\xbf{}
+fn test_i_structure_UTF_8_BOM_empty_object() -> bool {
+    return no_hex("efbbbf7b7d", ErrorKind::UnexpectedCharacter, 0)
+}

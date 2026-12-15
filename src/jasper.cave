@@ -1,0 +1,3322 @@
+// Jasper — a JSON library for Cave (RFC 8259).
+//
+// Four ways to work with JSON, all in this one module:
+//
+//   - A value tree. `parse` reads a whole JSON text into a `Document`: an
+//     arena of nodes, each named by an `i32` id, with the top-level value at
+//     id 0. Accessors take the document and an id, so nothing borrows from
+//     anything else. The same document can be built or changed with the
+//     `set_*`, `object_set_*` and `array_push_*` functions and written back
+//     with `serialize`.
+//
+//         match jasper::parse(&text) {
+//             Ok(doc) => { let port = jasper::i64_or(&doc, 0, "server.port", 8080) }
+//             Err(e) => { /* e.kind, e.offset, e.line, e.column */ }
+//         }
+//
+//   - A streaming `Writer` that produces JSON without a tree and refuses
+//     calls that would produce malformed output.
+//   - A pull parser, `Reader` with `next_token`, that walks a complete buffer
+//     token by token without building anything. `parse` is built on it, so
+//     both accept exactly the same texts.
+//   - `Lines` with `next_line`, to walk the records of a JSON Lines buffer.
+//
+// Rules that hold for every function here:
+//   - No input makes a function trap. Malformed JSON is an `Err` or an
+//     `Error` token with a kind and a position. An id that names no node
+//     (including -1, which `get` returns for a missing key) is accepted
+//     everywhere and reads as absent: `Kind::Missing`, `None`, `false`, 0 or
+//     -1.
+//   - Nothing here recurses, so neither deep input nor a deep document built
+//     by hand can overflow the stack.
+//   - Parsing and serializing take time linear in their input, given that key
+//     hashes spread. Objects with more than 8 members are indexed with
+//     FNV-1a, which is not keyed: a text built to collide can make the
+//     lookups in one object slow.
+//   - Offsets, lengths and ids are `i32`, as `len` is.
+//
+// Choices where RFC 8259 leaves room (each is tested):
+//   - Numbers. A number written as an integer that fits an `i64` is kept as
+//     `Kind::Integer`, exactly. Every other number (a fraction, an exponent,
+//     an integer beyond `i64`, and `-0`) is `Kind::Float`: its source text is
+//     kept, so `number_text` and `serialize` give back the digits unchanged,
+//     and `as_f64` gives the nearest `f64` (`std::parse_f64`). A number too large for a
+//     finite `f64` (`1e400`) is the error `NumberOutOfRange`; one too small
+//     (`1e-400`) is zero.
+//   - Duplicate object keys are accepted, and the last value wins, placed
+//     where the key first appeared. `ParseOptions.duplicate_keys` can keep
+//     the first value or reject the text instead.
+//   - A `\uXXXX` escape for half of a surrogate pair is the error
+//     `LoneSurrogate`; `ParseOptions.replace_lone_surrogates` turns it into
+//     U+FFFD instead. Strings are therefore always valid UTF-8. `\u0000` is
+//     accepted and stored as a zero byte.
+//   - A byte order mark, comments and trailing commas are errors unless the
+//     matching `ParseOptions` field is set.
+//   - Nesting is limited to `ParseOptions.max_depth` (512 unless changed).
+//
+// Memory. A node takes 12 bytes; an array adds 4 bytes per element and an
+// object 8 bytes per member, plus 8 bytes per non-empty container. Strings,
+// keys and the source texts of parsed floats are stored once in one shared
+// byte buffer, each key and float text with one length byte in front (a key
+// repeated across objects is usually stored once). A float set by hand
+// takes 8 bytes instead of a text.
+// The README gives measured figures. Nodes removed or replaced are not
+// reclaimed: `copy` into a new document to compact.
+
+use std::Option
+use std::Result
+
+// ---------------------------------------------------------------------------
+// Public types
+// ---------------------------------------------------------------------------
+
+/// The type of a node. `Missing` is what `kind` reports for an id that names no node, such as the -1 from a failed `get`.
+pub enum Kind {
+    Missing,
+    Null,
+    Bool,
+    Integer,
+    Float,
+    String,
+    Array,
+    Object,
+}
+
+/// Why a JSON text was rejected.
+pub enum ErrorKind {
+    UnexpectedEnd,
+    UnexpectedCharacter,
+    TrailingCharacters,
+    InvalidLiteral,
+    InvalidNumber,
+    NumberOutOfRange,
+    UnterminatedString,
+    ControlCharacter,
+    InvalidEscape,
+    LoneSurrogate,
+    InvalidUtf8,
+    ExpectedKey,
+    ExpectedColon,
+    ExpectedCommaOrEnd,
+    TrailingComma,
+    UnterminatedComment,
+    DuplicateKey,
+    TooDeep,
+    TooManyNodes,
+}
+
+/// A rejected JSON text: the reason, the byte offset where it was detected, and that offset as a line and column, both counted from 1. A line ends at LF, CRLF or a lone CR. The column counts characters (UTF-8 lead bytes), not bytes.
+pub struct ParseError {
+    kind: ErrorKind,
+    offset: i32,
+    line: i32,
+    column: i32,
+}
+
+/// What `parse_with` does with an object key that appears more than once. `KeepLast` and `KeepFirst` keep one member, at the position of the first appearance; `Reject` makes the text an error (`DuplicateKey`).
+pub enum Duplicates {
+    KeepLast,
+    KeepFirst,
+    Reject,
+}
+
+/// What `parse_with` and `reader_new` accept beyond strict RFC 8259, and their limits. Start from `parse_options()` and change fields.
+pub struct ParseOptions {
+    allow_comments: bool,
+    allow_trailing_commas: bool,
+    allow_bom: bool,
+    replace_lone_surrogates: bool,
+    duplicate_keys: Duplicates,
+    max_depth: i32,
+    max_nodes: i32,
+}
+
+/// One value in a `Document`. Read nodes through the accessor functions; the fields are an implementation detail and may change.
+pub struct Node {
+    tag: u8,
+    a: i32,
+    b: i32,
+}
+
+/// A JSON value tree: every node, with the top-level value at id 0. Build one with `parse` or `new_document`; read and change it through the functions of this module, not through its fields.
+pub struct Document {
+    nodes: [Node],
+    links: [i32],
+    slots: [i32],
+    text: bytes,
+    floats: [f64],
+    key_cache: [i32],
+}
+
+/// What `serialize` and a `Writer` do with an `f64` that is NaN or infinite, which JSON cannot express: `Fail` reports an error, `AsNull` writes `null`.
+pub enum NonFinite {
+    Fail,
+    AsNull,
+}
+
+/// How `serialize` and a `Writer` format their output. Start from `compact_options()` or `pretty_options(n)` and change fields.
+pub struct SerializeOptions {
+    indent: i32,
+    indent_tabs: bool,
+    sort_keys: bool,
+    escape_non_ascii: bool,
+    escape_slash: bool,
+    escape_html: bool,
+    canonical_numbers: bool,
+    non_finite: NonFinite,
+}
+
+/// Why `serialize` wrote nothing.
+pub enum SerializeError {
+    MissingNode,
+    NonFiniteNumber,
+    OutputTooLarge,
+}
+
+/// The state of a `Writer`: `None` while every call so far was accepted, otherwise the first misuse or failure.
+pub enum WriterError {
+    None,
+    ValueWithoutKey,
+    KeyNotExpected,
+    KeyWithoutValue,
+    MismatchedEnd,
+    UnbalancedEnd,
+    ValueAfterEnd,
+    Incomplete,
+    NonFiniteNumber,
+    InvalidUtf8,
+    MissingNode,
+    OutputTooLarge,
+}
+
+/// A streaming JSON writer: the open containers and what may come next. Make one with `writer_new`; pass the output buffer to each call.
+pub struct Writer {
+    options: SerializeOptions,
+    stack: bytes,
+    state: i32,
+    first: bool,
+    error: WriterError,
+}
+
+/// The kind of a `Token`.
+pub enum TokenKind {
+    BeginObject,
+    EndObject,
+    BeginArray,
+    EndArray,
+    Key,
+    String,
+    Number,
+    True,
+    False,
+    Null,
+    End,
+    Error,
+}
+
+/// One token from `next_token`: its kind and the bytes `start..end` of the input it covers (a `Key` or `String` includes its quotes; a `Key` does not include the colon). `plain` is true for a `Key` or `String` without escapes, whose value is exactly the bytes between the quotes, and for a `Number` written as an integer.
+pub struct Token {
+    kind: TokenKind,
+    start: i32,
+    end: i32,
+    plain: bool,
+}
+
+/// A pull parser over one complete input buffer: a position, the open containers and what may come next. Make one with `reader_new`.
+pub struct Reader {
+    options: ParseOptions,
+    stack: bytes,
+    pos: i32,
+    mode: i32,
+    failed: bool,
+    error: ParseError,
+}
+
+/// A cursor over a JSON Lines (NDJSON) buffer. After `next_line` returns true, the record is bytes `start..end` of the input and `line` is its line number, counted from 1.
+pub struct Lines {
+    pos: i32,
+    start: i32,
+    end: i32,
+    line: i32,
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+fn t_null() -> u8 { return 0 }
+fn t_false() -> u8 { return 1 }
+fn t_true() -> u8 { return 2 }
+fn t_int() -> u8 { return 3 }
+fn t_float() -> u8 { return 4 }
+fn t_string() -> u8 { return 5 }
+fn t_array() -> u8 { return 6 }
+fn t_object() -> u8 { return 7 }
+
+// The most entries `nodes` and `links` may hold, and the most bytes `text`
+// may hold. Functions that add to a document fail before passing these, so
+// no length can exceed what `len` can report.
+fn max_entries() -> i32 { return 1073741824 }
+fn max_text() -> i64 { return 2147483000 }
+
+// An object with more members than this gets a hash index.
+fn index_threshold() -> i32 { return 8 }
+
+fn is_digit(c: u8) -> bool {
+    return c >= '0' && c <= '9'
+}
+
+fn is_alnum(c: u8) -> bool {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+fn is_space(c: u8) -> bool {
+    return c == ' ' || c == '\n' || c == '\r' || c == '\t'
+}
+
+// The value of a hex digit, or -1.
+fn hex_value(c: u8) -> i32 {
+    if c >= '0' && c <= '9' {
+        return (c - '0') as i32
+    }
+    if c >= 'a' && c <= 'f' {
+        return (c - 'a') as i32 + 10
+    }
+    if c >= 'A' && c <= 'F' {
+        return (c - 'A') as i32 + 10
+    }
+    return -1
+}
+
+// The four hex digits at `s[i..i+4]` as a number; -1 when one is not a hex
+// digit, -2 when the input ends first.
+fn hex4(s: &[u8], i: i32) -> i32 {
+    let n = len(s)
+    var v = 0
+    for k in 0..4 {
+        if i + k >= n {
+            return -2
+        }
+        let d = hex_value(s[i + k])
+        if d < 0 {
+            return -1
+        }
+        v = v * 16 + d
+    }
+    return v
+}
+
+fn hex_digit(v: i32) -> u8 {
+    if v < 10 {
+        return ('0' as i32 + v) as u8
+    }
+    return ('a' as i32 + v - 10) as u8
+}
+
+// The length (2, 3 or 4) of the well-formed UTF-8 sequence that starts with
+// the non-ASCII byte `s[i]`, or 0 when there is none: a stray continuation
+// byte, a truncated or overlong sequence, a surrogate, or a value above
+// U+10FFFF.
+fn utf8_len(s: &[u8], i: i32) -> i32 {
+    let n = len(s)
+    let c = s[i]
+    if c >= 194 && c <= 223 {
+        if i + 1 < n && is_cont(s[i + 1]) {
+            return 2
+        }
+        return 0
+    }
+    if c >= 224 && c <= 239 {
+        if i + 2 >= n {
+            return 0
+        }
+        let d = s[i + 1]
+        if !is_cont(d) || !is_cont(s[i + 2]) {
+            return 0
+        }
+        if c == 224 && d < 160 {
+            return 0
+        }
+        if c == 237 && d > 159 {
+            return 0
+        }
+        return 3
+    }
+    if c >= 240 && c <= 244 {
+        if i + 3 >= n {
+            return 0
+        }
+        let d = s[i + 1]
+        if !is_cont(d) || !is_cont(s[i + 2]) || !is_cont(s[i + 3]) {
+            return 0
+        }
+        if c == 240 && d < 144 {
+            return 0
+        }
+        if c == 244 && d > 143 {
+            return 0
+        }
+        return 4
+    }
+    return 0
+}
+
+fn is_cont(c: u8) -> bool {
+    return c >= 128 && c <= 191
+}
+
+fn valid_utf8(s: &[u8]) -> bool {
+    let n = len(s)
+    var i = 0
+    while i < n {
+        if s[i] < 128 {
+            i += 1
+        } else {
+            let l = utf8_len(s, i)
+            if l == 0 {
+                return false
+            }
+            i += l
+        }
+    }
+    return true
+}
+
+// The code point of the well-formed `l`-byte sequence at `s[i]`.
+fn code_point(s: &[u8], i: i32, l: i32) -> i32 {
+    if l == 2 {
+        return ((s[i] as i32 & 31) << 6) | (s[i + 1] as i32 & 63)
+    }
+    if l == 3 {
+        return ((s[i] as i32 & 15) << 12) | ((s[i + 1] as i32 & 63) << 6) | (s[i + 2] as i32 & 63)
+    }
+    return ((s[i] as i32 & 7) << 18) | ((s[i + 1] as i32 & 63) << 12) | ((s[i + 2] as i32 & 63) << 6) | (s[i + 3] as i32 & 63)
+}
+
+fn append_utf8(out: &mut bytes, cp: i32) {
+    if cp < 128 {
+        push(out, cp as u8)
+    } else if cp < 2048 {
+        push(out, (192 + (cp >> 6)) as u8)
+        push(out, (128 + (cp & 63)) as u8)
+    } else if cp < 65536 {
+        push(out, (224 + (cp >> 12)) as u8)
+        push(out, (128 + ((cp >> 6) & 63)) as u8)
+        push(out, (128 + (cp & 63)) as u8)
+    } else {
+        push(out, (240 + (cp >> 18)) as u8)
+        push(out, (128 + ((cp >> 12) & 63)) as u8)
+        push(out, (128 + ((cp >> 6) & 63)) as u8)
+        push(out, (128 + (cp & 63)) as u8)
+    }
+}
+
+// An `i64` is stored in a node as two `i32` halves.
+fn low_half(v: i64) -> i32 {
+    let l = v & 4294967295
+    if l >= 2147483648 {
+        return (l - 4294967296) as i32
+    }
+    return l as i32
+}
+
+fn high_half(v: i64) -> i32 {
+    return (v >> 32) as i32
+}
+
+fn join_halves(lo: i32, hi: i32) -> i64 {
+    return ((hi as i64) << 32) | ((lo as i64) & 4294967295)
+}
+
+fn is_finite(x: f64) -> bool {
+    return x - x == 0.0
+}
+
+// Removes bytes from the end of `out` until it is `n` long.
+fn shrink(out: &mut bytes, n: i32) {
+    while len(out) > n {
+        let dropped = pop(out)
+    }
+}
+
+// Writes `v` at index `i` of a sequence used as a stack whose live part ends
+// at `i`: overwrites a stale entry or grows by one.
+fn put(s: &mut [i32], i: i32, v: i32) {
+    if i < len(s) {
+        s[i] = v
+    } else {
+        push(s, v)
+    }
+}
+
+// FNV-1a over 32 bits, held in an `i64`.
+fn hash_bytes(s: &[u8]) -> i64 {
+    var h: i64 = 2166136261
+    for c in s {
+        h = ((h ^ (c as i64)) * 16777619) & 4294967295
+    }
+    return h
+}
+
+// Where a key with hash `h` starts probing in a table of `mask + 1` entries.
+fn first_slot(h: i64, mask: i32) -> i32 {
+    return (h & (mask as i64)) as i32
+}
+
+fn hash_str(s: &str) -> i64 {
+    var h: i64 = 2166136261
+    for i in 0..len(s) {
+        h = ((h ^ (s[i] as i64)) * 16777619) & 4294967295
+    }
+    return h
+}
+
+// ---------------------------------------------------------------------------
+// The text buffer: strings, keys and number texts
+// ---------------------------------------------------------------------------
+//
+// A string node holds its offset and length. A key or a kept number text is
+// named by one offset, so it is stored with its length in front, as a
+// little-endian base-128 number (one byte for lengths under 128).
+
+fn put_len(text: &mut bytes, n: i32) {
+    var v = n
+    while v >= 128 {
+        push(text, ((v & 127) + 128) as u8)
+        v = v >> 7
+    }
+    push(text, v as u8)
+}
+
+fn get_len(text: &bytes, off: i32) -> i32 {
+    var v = 0
+    var shift = 0
+    var i = off
+    while shift < 35 {
+        let c = text[i] as i32
+        v = v | ((c & 127) << shift)
+        if c < 128 {
+            return v
+        }
+        shift += 7
+        i += 1
+    }
+    return v
+}
+
+fn len_size(n: i32) -> i32 {
+    if n < 128 {
+        return 1
+    }
+    if n < 16384 {
+        return 2
+    }
+    if n < 2097152 {
+        return 3
+    }
+    if n < 268435456 {
+        return 4
+    }
+    return 5
+}
+
+// Whether `extra` more bytes fit in the text buffer.
+fn text_room(doc: &Document, extra: i32) -> bool {
+    return (len(doc.text) as i64) + (extra as i64) + 8 <= max_text()
+}
+
+fn key_matches(doc: &Document, off: i32, key: &[u8]) -> bool {
+    let l = get_len(&doc.text, off)
+    if l != len(key) {
+        return false
+    }
+    let s = off + len_size(l)
+    return std::bytes_eq(doc.text[s:s + l], key)
+}
+
+fn key_matches_str(doc: &Document, off: i32, key: &str) -> bool {
+    let l = get_len(&doc.text, off)
+    if l != len(key) {
+        return false
+    }
+    let s = off + len_size(l)
+    return std::bytes_eq_str(doc.text[s:s + l], key)
+}
+
+fn keys_equal(doc: &Document, x: i32, y: i32) -> bool {
+    if x == y {
+        return true
+    }
+    let l = get_len(&doc.text, y)
+    let s = y + len_size(l)
+    return key_matches(doc, x, doc.text[s:s + l])
+}
+
+fn hash_key(doc: &Document, off: i32) -> i64 {
+    let l = get_len(&doc.text, off)
+    let s = off + len_size(l)
+    return hash_bytes(doc.text[s:s + l])
+}
+
+fn compare_keys(doc: &Document, x: i32, y: i32) -> i32 {
+    let lx = get_len(&doc.text, x)
+    let sx = x + len_size(lx)
+    let ly = get_len(&doc.text, y)
+    let sy = y + len_size(ly)
+    return std::bytes_cmp(doc.text[sx:sx + lx], doc.text[sy:sy + ly])
+}
+
+fn key_cache_size() -> i32 { return 512 }
+
+// Stores `key` with its length in front and returns its offset. Once a
+// document has 64 nodes, a small cache of recently stored keys is consulted
+// first, so the keys of a repeated record shape are stored once.
+fn intern(doc: &mut Document, key: &[u8]) -> i32 {
+    var slot = -1
+    if len(doc.key_cache) == 0 && len(doc.nodes) >= 64 {
+        for i in 0..key_cache_size() {
+            push(doc.key_cache, -1)
+        }
+    }
+    if len(doc.key_cache) > 0 {
+        slot = (hash_bytes(key) & 511) as i32
+        let cached = doc.key_cache[slot]
+        if cached >= 0 && key_matches(doc, cached, key) {
+            return cached
+        }
+    }
+    let off = len(doc.text)
+    put_len(&mut doc.text, len(key))
+    std::append_byte_slice(&mut doc.text, key)
+    if slot >= 0 {
+        doc.key_cache[slot] = off
+    }
+    return off
+}
+
+// ---------------------------------------------------------------------------
+// The arena
+// ---------------------------------------------------------------------------
+//
+// A node is a tag and two numbers:
+//   null, false, true   nothing
+//   integer             the low and high halves of the i64
+//   float               parsed: b = offset of its source text, from which
+//                       the value is computed on demand; set by hand: b = -1
+//                       and a = index in `floats`
+//   string              a = offset in `text`, b = length
+//   array, object       a = start of its entries in `links` (-1 while it
+//                       has never had any), b = number of elements or members
+//
+// A container's entries are element ids (array) or pairs of key offset and
+// value id (object). Two numbers sit in front of them: at a-2 the capacity
+// in elements or members, at a-1 the start of the object's hash table in
+// `slots`, or -1. A hash table is a power-of-two run of entries, each a
+// member position plus one or 0 for empty, with its size in front of it.
+
+fn valid(doc: &Document, id: i32) -> bool {
+    return id >= 0 && id < len(doc.nodes)
+}
+
+fn has_tag(doc: &Document, id: i32, tag: u8) -> bool {
+    if !valid(doc, id) {
+        return false
+    }
+    return doc.nodes[id].tag == tag
+}
+
+// The value of float node `nd`.
+fn float_value(doc: &Document, nd: Node) -> f64 {
+    if nd.b < 0 {
+        return doc.floats[nd.a]
+    }
+    let l = get_len(&doc.text, nd.b)
+    let s = nd.b + len_size(l)
+    match std::parse_f64(doc.text[s:s + l]) {
+        Some(x) => { return x }
+        None => { return 0.0 }
+    }
+}
+
+fn stride(tag: u8) -> i32 {
+    if tag == t_object() {
+        return 2
+    }
+    return 1
+}
+
+fn empty_document() -> Document {
+    return Document {
+        nodes: seq_new(),
+        links: seq_new(),
+        slots: seq_new(),
+        text: seq_new(),
+        floats: seq_new(),
+        key_cache: seq_new(),
+    }
+}
+
+// The position of the member of object `id` named `key`, or -1.
+fn find_member(doc: &Document, id: i32, key: &[u8]) -> i32 {
+    let nd = doc.nodes[id]
+    if nd.b == 0 {
+        return -1
+    }
+    let tab = doc.links[nd.a - 1]
+    if tab < 0 {
+        for i in 0..nd.b {
+            if key_matches(doc, doc.links[nd.a + 2 * i], key) {
+                return i
+            }
+        }
+        return -1
+    }
+    let mask = doc.slots[tab - 1] - 1
+    var h = first_slot(hash_bytes(key), mask)
+    while true {
+        let e = doc.slots[tab + h]
+        if e == 0 {
+            return -1
+        }
+        if key_matches(doc, doc.links[nd.a + 2 * (e - 1)], key) {
+            return e - 1
+        }
+        h = (h + 1) & mask
+    }
+    return -1
+}
+
+fn find_member_str(doc: &Document, id: i32, key: &str) -> i32 {
+    let nd = doc.nodes[id]
+    if nd.b == 0 {
+        return -1
+    }
+    let tab = doc.links[nd.a - 1]
+    if tab < 0 {
+        for i in 0..nd.b {
+            if key_matches_str(doc, doc.links[nd.a + 2 * i], key) {
+                return i
+            }
+        }
+        return -1
+    }
+    let mask = doc.slots[tab - 1] - 1
+    var h = first_slot(hash_str(key), mask)
+    while true {
+        let e = doc.slots[tab + h]
+        if e == 0 {
+            return -1
+        }
+        if key_matches_str(doc, doc.links[nd.a + 2 * (e - 1)], key) {
+            return e - 1
+        }
+        h = (h + 1) & mask
+    }
+    return -1
+}
+
+fn dup_last() -> i32 { return 0 }
+fn dup_first() -> i32 { return 1 }
+fn dup_reject() -> i32 { return 2 }
+
+fn dup_code(d: Duplicates) -> i32 {
+    match d {
+        KeepLast => { return dup_last() }
+        KeepFirst => { return dup_first() }
+        Reject => { return dup_reject() }
+    }
+}
+
+// Resolves duplicate keys among the members of object `id`, which has no
+// hash table, by comparing every pair. For at most `index_threshold()`
+// members. Returns -1, or under `dup_reject()` the position of the first
+// member that repeats an earlier key.
+fn dedupe_small(doc: &mut Document, id: i32, policy: i32) -> i32 {
+    let a = doc.nodes[id].a
+    let count = doc.nodes[id].b
+    var w = 0
+    for i in 0..count {
+        let koff = doc.links[a + 2 * i]
+        let val = doc.links[a + 2 * i + 1]
+        var found = -1
+        for j in 0..w {
+            if keys_equal(doc, doc.links[a + 2 * j], koff) {
+                found = j
+                break
+            }
+        }
+        if found >= 0 {
+            if policy == dup_reject() {
+                return i
+            }
+            if policy == dup_last() {
+                doc.links[a + 2 * found + 1] = val
+            }
+        } else {
+            doc.links[a + 2 * w] = koff
+            doc.links[a + 2 * w + 1] = val
+            w += 1
+        }
+    }
+    doc.nodes[id].b = w
+    return -1
+}
+
+// Builds (or rebuilds) the hash table of object `id` from its members,
+// resolving duplicate keys as `dedupe_small` does. Returns -1 on success, the
+// position of a repeated key under `dup_reject()`, or -2 when the table does
+// not fit.
+fn reindex(doc: &mut Document, id: i32, policy: i32) -> i32 {
+    let a = doc.nodes[id].a
+    let count = doc.nodes[id].b
+    var size = 16
+    while size < count * 2 {
+        size = size * 2
+    }
+    var tab = doc.links[a - 1]
+    if tab >= 0 && doc.slots[tab - 1] >= size {
+        size = doc.slots[tab - 1]
+        for i in 0..size {
+            doc.slots[tab + i] = 0
+        }
+    } else {
+        if (len(doc.slots) as i64) + (size as i64) + 1 > max_text() {
+            return -2
+        }
+        push(doc.slots, size)
+        tab = len(doc.slots)
+        for i in 0..size {
+            push(doc.slots, 0)
+        }
+        doc.links[a - 1] = tab
+    }
+    let mask = size - 1
+    var w = 0
+    for i in 0..count {
+        let koff = doc.links[a + 2 * i]
+        let val = doc.links[a + 2 * i + 1]
+        var h = first_slot(hash_key(doc, koff), mask)
+        var found = -1
+        while true {
+            let e = doc.slots[tab + h]
+            if e == 0 {
+                break
+            }
+            if keys_equal(doc, doc.links[a + 2 * (e - 1)], koff) {
+                found = e - 1
+                break
+            }
+            h = (h + 1) & mask
+        }
+        if found >= 0 {
+            if policy == dup_reject() {
+                return i
+            }
+            if policy == dup_last() {
+                doc.links[a + 2 * found + 1] = val
+            }
+        } else {
+            doc.links[a + 2 * w] = koff
+            doc.links[a + 2 * w + 1] = val
+            doc.slots[tab + h] = w + 1
+            w += 1
+        }
+    }
+    doc.nodes[id].b = w
+    return -1
+}
+
+// Makes room for one more element or member in container `id` and returns
+// the start of its entries, or -1 when the document is full. The entries
+// move to the end of `links` when they cannot grow in place.
+fn grow(doc: &mut Document, id: i32) -> i32 {
+    let nd = doc.nodes[id]
+    let step = stride(nd.tag)
+    if nd.a < 0 {
+        if len(doc.links) > max_entries() - 16 {
+            return -1
+        }
+        push(doc.links, 4)
+        push(doc.links, -1)
+        let a = len(doc.links)
+        for i in 0..4 * step {
+            push(doc.links, 0)
+        }
+        doc.nodes[id].a = a
+        return a
+    }
+    let cap = doc.links[nd.a - 2]
+    if nd.b < cap {
+        return nd.a
+    }
+    var more = cap
+    if more < 4 {
+        more = 4
+    }
+    if (len(doc.links) as i64) + ((cap + more) as i64) * (step as i64) + 2 > (max_entries() as i64) {
+        return -1
+    }
+    if nd.a + cap * step == len(doc.links) {
+        for i in 0..more * step {
+            push(doc.links, 0)
+        }
+        doc.links[nd.a - 2] = cap + more
+        return nd.a
+    }
+    let tab = doc.links[nd.a - 1]
+    push(doc.links, cap + more)
+    push(doc.links, tab)
+    let a = len(doc.links)
+    for i in 0..nd.b * step {
+        let v = doc.links[nd.a + i]
+        push(doc.links, v)
+    }
+    for i in 0..(cap + more - nd.b) * step {
+        push(doc.links, 0)
+    }
+    doc.nodes[id].a = a
+    return a
+}
+
+// Adds a null element at position `at` of array `arr` and returns its id, or
+// -1 when the document is full.
+fn add_element(doc: &mut Document, arr: i32, at: i32) -> i32 {
+    if len(doc.nodes) >= max_entries() {
+        return -1
+    }
+    let a = grow(doc, arr)
+    if a < 0 {
+        return -1
+    }
+    let count = doc.nodes[arr].b
+    let id = len(doc.nodes)
+    push(doc.nodes, Node { tag: t_null(), a: 0, b: 0 })
+    var i = count
+    while i > at {
+        let v = doc.links[a + i - 1]
+        doc.links[a + i] = v
+        i -= 1
+    }
+    doc.links[a + at] = id
+    doc.nodes[arr].b = count + 1
+    return id
+}
+
+// Adds a member named `key` (valid UTF-8, not yet present) with a null value
+// to object `obj` and returns the value's id, or -1 when the document is
+// full.
+fn add_member(doc: &mut Document, obj: i32, key: &[u8]) -> i32 {
+    if len(doc.nodes) >= max_entries() || !text_room(doc, len(key)) {
+        return -1
+    }
+    let a = grow(doc, obj)
+    if a < 0 {
+        return -1
+    }
+    let count = doc.nodes[obj].b
+    let tab = doc.links[a - 1]
+    var size = 0
+    if tab >= 0 {
+        size = doc.slots[tab - 1]
+    }
+    let koff = intern(doc, key)
+    let id = len(doc.nodes)
+    push(doc.nodes, Node { tag: t_null(), a: 0, b: 0 })
+    doc.links[a + 2 * count] = koff
+    doc.links[a + 2 * count + 1] = id
+    doc.nodes[obj].b = count + 1
+    if tab >= 0 && (count + 1) * 2 <= size {
+        let mask = size - 1
+        var h = first_slot(hash_bytes(key), mask)
+        while doc.slots[tab + h] != 0 {
+            h = (h + 1) & mask
+        }
+        doc.slots[tab + h] = count + 1
+    } else if tab >= 0 || count + 1 > index_threshold() {
+        if reindex(doc, obj, dup_last()) == -2 {
+            doc.nodes[obj].b = count
+            return -1
+        }
+    }
+    return id
+}
+
+// ---------------------------------------------------------------------------
+// Options
+// ---------------------------------------------------------------------------
+
+/// The default parse options: strict RFC 8259 (no comments, trailing commas or byte order mark; lone surrogate escapes rejected), duplicate keys keep the last value, at most 512 levels of nesting, and no limit on nodes beyond what an `i32` can count.
+pub fn parse_options() -> ParseOptions {
+    return ParseOptions {
+        allow_comments: false,
+        allow_trailing_commas: false,
+        allow_bom: false,
+        replace_lone_surrogates: false,
+        duplicate_keys: Duplicates::KeepLast,
+        max_depth: 512,
+        max_nodes: 2147483647,
+    }
+}
+
+/// Options for the most compact output: no whitespace, members in stored order, only the escapes JSON requires, kept number texts written as they were read, and NaN or an infinity an error.
+pub fn compact_options() -> SerializeOptions {
+    return SerializeOptions {
+        indent: 0,
+        indent_tabs: false,
+        sort_keys: false,
+        escape_non_ascii: false,
+        escape_slash: false,
+        escape_html: false,
+        canonical_numbers: false,
+        non_finite: NonFinite::Fail,
+    }
+}
+
+/// `compact_options()` with one element or member per line, indented by `indent` spaces per level (values below 1 mean 1, values above 32 mean 32). An empty array or object stays `[]` or `{}`. Set `indent_tabs` for one tab per level instead.
+pub fn pretty_options(indent: i32) -> SerializeOptions {
+    var o = compact_options()
+    o.indent = indent
+    if indent < 1 {
+        o.indent = 1
+    }
+    if indent > 32 {
+        o.indent = 32
+    }
+    return o
+}
+
+// ---------------------------------------------------------------------------
+// The pull parser
+// ---------------------------------------------------------------------------
+
+// What the reader expects next.
+fn m_start() -> i32 { return 0 }
+fn m_value() -> i32 { return 1 }
+fn m_first_value() -> i32 { return 2 }
+fn m_key() -> i32 { return 3 }
+fn m_first_key() -> i32 { return 4 }
+fn m_after() -> i32 { return 5 }
+
+fn c_object() -> u8 { return 1 }
+fn c_array() -> u8 { return 2 }
+
+// The result of scanning one string, number, literal or run of white space:
+// where it ends, or what is wrong and where.
+struct Scan {
+    ok: bool,
+    end: i32,
+    plain: bool,
+    kind: ErrorKind,
+    at: i32,
+}
+
+fn scan_ok(end: i32, plain: bool) -> Scan {
+    return Scan { ok: true, end: end, plain: plain, kind: ErrorKind::UnexpectedEnd, at: 0 }
+}
+
+fn scan_bad(kind: ErrorKind, at: i32) -> Scan {
+    return Scan { ok: false, end: 0, plain: false, kind: kind, at: at }
+}
+
+// The line and column of byte `offset` of `input`.
+fn locate(input: &[u8], kind: ErrorKind, offset: i32) -> ParseError {
+    let n = len(input)
+    var stop = offset
+    if stop > n {
+        stop = n
+    }
+    var line = 1
+    var column = 1
+    for i in 0..stop {
+        let c = input[i]
+        if c == '\n' {
+            line += 1
+            column = 1
+        } else if c == '\r' {
+            if i + 1 >= n || input[i + 1] != '\n' {
+                line += 1
+                column = 1
+            }
+        } else if c < 128 || c >= 192 {
+            column += 1
+        }
+    }
+    return ParseError { kind: kind, offset: offset, line: line, column: column }
+}
+
+fn make_token(kind: TokenKind, start: i32, end: i32, plain: bool) -> Token {
+    return Token { kind: kind, start: start, end: end, plain: plain }
+}
+
+fn error_token(r: &Reader) -> Token {
+    return make_token(TokenKind::Error, r.error.offset, r.error.offset, false)
+}
+
+// Stops the reader with an error at byte `at`. When the byte there is not
+// the start of well-formed UTF-8, that is the error reported, whatever the
+// grammar expected at that point.
+fn fail(r: &mut Reader, input: &[u8], kind: ErrorKind, at: i32) -> Token {
+    r.failed = true
+    if at >= 0 && at < len(input) && input[at] >= 128 && utf8_len(input, at) == 0 {
+        r.error = locate(input, ErrorKind::InvalidUtf8, at)
+    } else {
+        r.error = locate(input, kind, at)
+    }
+    return error_token(r)
+}
+
+// Skips white space from `pos`, and comments when `comments` is set.
+fn scan_space(input: &[u8], pos: i32, comments: bool) -> Scan {
+    let n = len(input)
+    var i = pos
+    while true {
+        while i < n && is_space(input[i]) {
+            i += 1
+        }
+        if !comments || i + 1 >= n || input[i] != '/' {
+            break
+        }
+        let open = i
+        if input[i + 1] == '/' {
+            i += 2
+            while i < n && input[i] != '\n' && input[i] != '\r' {
+                if input[i] < 128 {
+                    i += 1
+                } else {
+                    let l = utf8_len(input, i)
+                    if l == 0 {
+                        return scan_bad(ErrorKind::InvalidUtf8, i)
+                    }
+                    i += l
+                }
+            }
+        } else if input[i + 1] == '*' {
+            i += 2
+            var closed = false
+            while i < n {
+                if input[i] == '*' && i + 1 < n && input[i + 1] == '/' {
+                    i += 2
+                    closed = true
+                    break
+                }
+                if input[i] < 128 {
+                    i += 1
+                } else {
+                    let l = utf8_len(input, i)
+                    if l == 0 {
+                        return scan_bad(ErrorKind::InvalidUtf8, i)
+                    }
+                    i += l
+                }
+            }
+            if !closed {
+                return scan_bad(ErrorKind::UnterminatedComment, open)
+            }
+        } else {
+            break
+        }
+    }
+    return scan_ok(i, true)
+}
+
+// Scans the string whose opening quote is at `start`. `end` is just past the
+// closing quote. Checks everything RFC 8259 requires of a string: no raw
+// control characters, well-formed escapes, well-formed UTF-8.
+fn scan_string(input: &[u8], start: i32, lone_ok: bool) -> Scan {
+    let n = len(input)
+    var i = start + 1
+    var plain = true
+    while i < n {
+        let c = input[i]
+        if c == '"' {
+            return scan_ok(i + 1, plain)
+        }
+        if c == '\\' {
+            plain = false
+            if i + 1 >= n {
+                break
+            }
+            let e = input[i + 1]
+            if e == 'u' {
+                let v = hex4(input, i + 2)
+                if v == -2 {
+                    break
+                }
+                if v < 0 {
+                    return scan_bad(ErrorKind::InvalidEscape, i)
+                }
+                var next = i + 6
+                if v >= 55296 && v <= 56319 {
+                    var paired = false
+                    if next + 1 < n && input[next] == '\\' && input[next + 1] == 'u' {
+                        let lo = hex4(input, next + 2)
+                        if lo == -2 {
+                            break
+                        }
+                        if lo >= 56320 && lo <= 57343 {
+                            paired = true
+                            next += 6
+                        }
+                    }
+                    if !paired && !lone_ok {
+                        return scan_bad(ErrorKind::LoneSurrogate, i)
+                    }
+                } else if v >= 56320 && v <= 57343 && !lone_ok {
+                    return scan_bad(ErrorKind::LoneSurrogate, i)
+                }
+                i = next
+            } else if e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't' {
+                i += 2
+            } else {
+                return scan_bad(ErrorKind::InvalidEscape, i)
+            }
+        } else if c < 32 {
+            return scan_bad(ErrorKind::ControlCharacter, i)
+        } else if c < 128 {
+            i += 1
+        } else {
+            let l = utf8_len(input, i)
+            if l == 0 {
+                return scan_bad(ErrorKind::InvalidUtf8, i)
+            }
+            i += l
+        }
+    }
+    return scan_bad(ErrorKind::UnterminatedString, start)
+}
+
+// Scans the number that starts at `start` (a `-` or a digit) by the grammar
+// of RFC 8259 section 6. `plain` reports integer syntax.
+fn scan_number(input: &[u8], start: i32) -> Scan {
+    let n = len(input)
+    var i = start
+    var plain = true
+    if input[i] == '-' {
+        i += 1
+    }
+    if i >= n || !is_digit(input[i]) {
+        return scan_bad(ErrorKind::InvalidNumber, i)
+    }
+    if input[i] == '0' {
+        i += 1
+    } else {
+        while i < n && is_digit(input[i]) {
+            i += 1
+        }
+    }
+    if i < n && input[i] == '.' {
+        plain = false
+        i += 1
+        if i >= n || !is_digit(input[i]) {
+            return scan_bad(ErrorKind::InvalidNumber, i)
+        }
+        while i < n && is_digit(input[i]) {
+            i += 1
+        }
+    }
+    if i < n && (input[i] == 'e' || input[i] == 'E') {
+        plain = false
+        i += 1
+        if i < n && (input[i] == '+' || input[i] == '-') {
+            i += 1
+        }
+        if i >= n || !is_digit(input[i]) {
+            return scan_bad(ErrorKind::InvalidNumber, i)
+        }
+        while i < n && is_digit(input[i]) {
+            i += 1
+        }
+    }
+    if i < n {
+        let c = input[i]
+        if is_alnum(c) || c == '.' || c == '+' || c == '-' {
+            return scan_bad(ErrorKind::InvalidNumber, i)
+        }
+    }
+    return scan_ok(i, plain)
+}
+
+// Scans the literal `word` (`true`, `false` or `null`) at `start`.
+fn scan_literal(input: &[u8], start: i32, word: &str) -> Scan {
+    let n = len(input)
+    let w = len(word)
+    for k in 0..w {
+        if start + k >= n {
+            return scan_bad(ErrorKind::UnexpectedEnd, n)
+        }
+        if input[start + k] != word[k] {
+            return scan_bad(ErrorKind::InvalidLiteral, start)
+        }
+    }
+    if start + w < n && is_alnum(input[start + w]) {
+        return scan_bad(ErrorKind::InvalidLiteral, start)
+    }
+    return scan_ok(start + w, true)
+}
+
+/// A reader at the start of an input, with the given options. `duplicate_keys` and `max_nodes` do not apply to a reader: it reports every key and counts nothing.
+pub fn reader_new(options: &ParseOptions) -> Reader {
+    return Reader {
+        options: *options,
+        stack: seq_new(),
+        pos: 0,
+        mode: m_start(),
+        failed: false,
+        error: ParseError { kind: ErrorKind::UnexpectedEnd, offset: 0, line: 1, column: 1 },
+    }
+}
+
+/// The next token of `input`, which must be the same complete buffer on every call. The tokens of a valid text are one value (a scalar, or `BeginObject`/`BeginArray` through its matching end, with a `Key` before each member value), then `End` on every later call. The reader checks the whole grammar, including strings and nesting depth, so a malformed text yields an `Error` token at the point of the fault and on every later call; `reader_error` then describes it. Number tokens are checked for syntax but not for range. Each call takes time linear in the bytes it passes over.
+pub fn next_token(r: &mut Reader, input: &[u8]) -> Token {
+    if r.failed {
+        return error_token(r)
+    }
+    let n = len(input)
+    let comments = r.options.allow_comments
+    var pos = r.pos
+    var mode = r.mode
+    if mode == m_start() && pos == 0 && n >= 3 && input[0] == 239 && input[1] == 187 && input[2] == 191 {
+        if !r.options.allow_bom {
+            return fail(r, input, ErrorKind::UnexpectedCharacter, 0)
+        }
+        pos = 3
+    }
+    let lead = scan_space(input, pos, comments)
+    if !lead.ok {
+        return fail(r, input, lead.kind, lead.at)
+    }
+    pos = lead.end
+    var after_comma = false
+    if mode == m_after() {
+        let depth = len(r.stack)
+        if depth == 0 {
+            if pos >= n {
+                r.pos = pos
+                return make_token(TokenKind::End, pos, pos, false)
+            }
+            return fail(r, input, ErrorKind::TrailingCharacters, pos)
+        }
+        if pos >= n {
+            return fail(r, input, ErrorKind::UnexpectedEnd, pos)
+        }
+        let c = input[pos]
+        let top = r.stack[depth - 1]
+        if c == ',' {
+            let gap = scan_space(input, pos + 1, comments)
+            if !gap.ok {
+                return fail(r, input, gap.kind, gap.at)
+            }
+            pos = gap.end
+            after_comma = true
+            if top == c_object() {
+                mode = m_key()
+            } else {
+                mode = m_value()
+            }
+        } else if c == ']' && top == c_array() {
+            let closed = pop(r.stack)
+            r.pos = pos + 1
+            return make_token(TokenKind::EndArray, pos, pos + 1, false)
+        } else if c == '}' && top == c_object() {
+            let closed = pop(r.stack)
+            r.pos = pos + 1
+            return make_token(TokenKind::EndObject, pos, pos + 1, false)
+        } else {
+            return fail(r, input, ErrorKind::ExpectedCommaOrEnd, pos)
+        }
+    }
+    if pos >= n {
+        return fail(r, input, ErrorKind::UnexpectedEnd, pos)
+    }
+    let c = input[pos]
+    if mode == m_key() || mode == m_first_key() {
+        if c == '}' {
+            if mode == m_key() && !r.options.allow_trailing_commas {
+                return fail(r, input, ErrorKind::TrailingComma, pos)
+            }
+            let closed = pop(r.stack)
+            r.pos = pos + 1
+            r.mode = m_after()
+            return make_token(TokenKind::EndObject, pos, pos + 1, false)
+        }
+        if c != '"' {
+            return fail(r, input, ErrorKind::ExpectedKey, pos)
+        }
+        let s = scan_string(input, pos, r.options.replace_lone_surrogates)
+        if !s.ok {
+            return fail(r, input, s.kind, s.at)
+        }
+        let gap = scan_space(input, s.end, comments)
+        if !gap.ok {
+            return fail(r, input, gap.kind, gap.at)
+        }
+        if gap.end >= n {
+            return fail(r, input, ErrorKind::UnexpectedEnd, gap.end)
+        }
+        if input[gap.end] != ':' {
+            return fail(r, input, ErrorKind::ExpectedColon, gap.end)
+        }
+        r.pos = gap.end + 1
+        r.mode = m_value()
+        return make_token(TokenKind::Key, pos, s.end, s.plain)
+    }
+    if c == ']' {
+        if mode == m_first_value() || (after_comma && r.options.allow_trailing_commas) {
+            let closed = pop(r.stack)
+            r.pos = pos + 1
+            r.mode = m_after()
+            return make_token(TokenKind::EndArray, pos, pos + 1, false)
+        }
+        if after_comma {
+            return fail(r, input, ErrorKind::TrailingComma, pos)
+        }
+        return fail(r, input, ErrorKind::UnexpectedCharacter, pos)
+    }
+    if c == '{' || c == '[' {
+        if len(r.stack) >= r.options.max_depth {
+            return fail(r, input, ErrorKind::TooDeep, pos)
+        }
+        r.pos = pos + 1
+        if c == '{' {
+            push(r.stack, c_object())
+            r.mode = m_first_key()
+            return make_token(TokenKind::BeginObject, pos, pos + 1, false)
+        }
+        push(r.stack, c_array())
+        r.mode = m_first_value()
+        return make_token(TokenKind::BeginArray, pos, pos + 1, false)
+    }
+    if c == '"' {
+        let s = scan_string(input, pos, r.options.replace_lone_surrogates)
+        if !s.ok {
+            return fail(r, input, s.kind, s.at)
+        }
+        r.pos = s.end
+        r.mode = m_after()
+        return make_token(TokenKind::String, pos, s.end, s.plain)
+    }
+    if c == '-' || is_digit(c) {
+        let s = scan_number(input, pos)
+        if !s.ok {
+            return fail(r, input, s.kind, s.at)
+        }
+        r.pos = s.end
+        r.mode = m_after()
+        return make_token(TokenKind::Number, pos, s.end, s.plain)
+    }
+    if c == 't' {
+        let s = scan_literal(input, pos, "true")
+        if !s.ok {
+            return fail(r, input, s.kind, s.at)
+        }
+        r.pos = s.end
+        r.mode = m_after()
+        return make_token(TokenKind::True, pos, s.end, true)
+    }
+    if c == 'f' {
+        let s = scan_literal(input, pos, "false")
+        if !s.ok {
+            return fail(r, input, s.kind, s.at)
+        }
+        r.pos = s.end
+        r.mode = m_after()
+        return make_token(TokenKind::False, pos, s.end, true)
+    }
+    if c == 'n' {
+        let s = scan_literal(input, pos, "null")
+        if !s.ok {
+            return fail(r, input, s.kind, s.at)
+        }
+        r.pos = s.end
+        r.mode = m_after()
+        return make_token(TokenKind::Null, pos, s.end, true)
+    }
+    return fail(r, input, ErrorKind::UnexpectedCharacter, pos)
+}
+
+/// The error that stopped `r`, or `None` while it has not failed.
+pub fn reader_error(r: &Reader) -> Option<ParseError> {
+    if r.failed {
+        return Option::Some(r.error)
+    }
+    return Option::None
+}
+
+/// The number of containers open at the reader's position: 0 before the top-level value and after it.
+pub fn reader_depth(r: &Reader) -> i32 {
+    return len(r.stack)
+}
+
+fn token_is_text(t: Token) -> bool {
+    match t.kind {
+        Key => { return true }
+        String => { return true }
+        _ => { return false }
+    }
+}
+
+fn token_is_number(t: Token) -> bool {
+    match t.kind {
+        Number => { return true }
+        _ => { return false }
+    }
+}
+
+fn span_ok(input: &[u8], t: Token) -> bool {
+    return t.start >= 0 && t.start <= t.end && t.end <= len(input)
+}
+
+// Appends the value of a string whose content (the bytes between the
+// quotes) is `s`, decoding escapes. Half of a surrogate pair becomes U+FFFD.
+// Returns false at an escape that is not well formed.
+fn decode_string(s: &[u8], out: &mut bytes) -> bool {
+    let n = len(s)
+    var i = 0
+    while i < n {
+        let c = s[i]
+        if c != '\\' {
+            push(out, c)
+            i += 1
+            continue
+        }
+        if i + 1 >= n {
+            return false
+        }
+        let e = s[i + 1]
+        if e == 'u' {
+            var v = hex4(s, i + 2)
+            if v < 0 {
+                return false
+            }
+            i += 6
+            if v >= 55296 && v <= 56319 {
+                var lo = -1
+                if i + 1 < n && s[i] == '\\' && s[i + 1] == 'u' {
+                    lo = hex4(s, i + 2)
+                }
+                if lo >= 56320 && lo <= 57343 {
+                    v = 65536 + ((v - 55296) << 10) + (lo - 56320)
+                    i += 6
+                } else {
+                    v = 65533
+                }
+            } else if v >= 56320 && v <= 57343 {
+                v = 65533
+            }
+            append_utf8(out, v)
+            continue
+        }
+        if e == 'n' {
+            push(out, '\n')
+        } else if e == 't' {
+            push(out, '\t')
+        } else if e == 'r' {
+            push(out, '\r')
+        } else if e == 'b' {
+            push(out, 8)
+        } else if e == 'f' {
+            push(out, 12)
+        } else if e == '"' || e == '\\' || e == '/' {
+            push(out, e)
+        } else {
+            return false
+        }
+        i += 2
+    }
+    return true
+}
+
+/// Appends to `out` the decoded value of a `Key` or `String` token `t` of `input` (escapes resolved, surrogate pairs combined, a replaced lone surrogate as U+FFFD), and returns true. Returns false for any other token, or one that does not fit `input`; `out` may then hold part of a value. For a token with `plain` set this is a copy of the bytes between the quotes. Linear in the token.
+pub fn token_string(input: &[u8], t: Token, out: &mut bytes) -> bool {
+    if !token_is_text(t) || !span_ok(input, t) || t.end - t.start < 2 {
+        return false
+    }
+    return decode_string(input[t.start + 1:t.end - 1], out)
+}
+
+/// The value of a `Number` token written as an integer that fits an `i64`; `None` for any other token, a number with a fraction or exponent, or one out of range.
+pub fn token_i64(input: &[u8], t: Token) -> Option<i64> {
+    if !token_is_number(t) || !t.plain || !span_ok(input, t) {
+        return Option::None
+    }
+    return std::parse_i64_decimal(input[t.start:t.end])
+}
+
+/// The value of a `Number` token as the nearest `f64`; `None` for any other token or a number too large to be finite.
+pub fn token_f64(input: &[u8], t: Token) -> Option<f64> {
+    if !token_is_number(t) || !span_ok(input, t) {
+        return Option::None
+    }
+    return std::parse_f64(input[t.start:t.end])
+}
+
+// ---------------------------------------------------------------------------
+// Parsing into a document
+// ---------------------------------------------------------------------------
+
+/// Parses `input` as one JSON text, strictly by RFC 8259, with the default options (`parse_options()`). The input must be UTF-8 and hold exactly one value with nothing but white space around it; the empty input is an error (`UnexpectedEnd`). Linear time; see the top of this file for what is kept of numbers, duplicate keys and escapes, and for memory use.
+pub fn parse(input: &[u8]) -> Result<Document, ParseError> {
+    let options = parse_options()
+    return parse_with(input, &options)
+}
+
+/// `parse` with the given options: optional comments, trailing commas, a leading byte order mark, U+FFFD for lone surrogate escapes, the duplicate-key policy, the nesting limit `max_depth` (a text with more open containers than that is `TooDeep`; any value is safe, since nothing recurses) and the node limit `max_nodes` (a text with more values is `TooManyNodes`).
+pub fn parse_with(input: &[u8], options: &ParseOptions) -> Result<Document, ParseError> {
+    var doc = empty_document()
+    var r = reader_new(options)
+    let policy = dup_code(options.duplicate_keys)
+    let reject = policy == dup_reject()
+    // Open containers: the node id and where its entries start in `pending`.
+    var frames: [i32] = seq_new()
+    var depth = 0
+    // Entries of the open containers: element ids, or key offset and value
+    // id. `keypos` runs parallel to `pending` and holds each key's input
+    // offset at the key's index; it is filled only when duplicates are
+    // rejected.
+    var pending: [i32] = seq_new()
+    var keypos: [i32] = seq_new()
+    var top = 0
+    var scratch: bytes = seq_new()
+    while true {
+        let t = next_token(&mut r, input)
+        var tag = t_null()
+        match t.kind {
+            End => {
+                break
+            }
+            Error => {
+                return Result::Err(r.error)
+            }
+            Key => {
+                var off = 0
+                if t.plain {
+                    off = intern(&mut doc, input[t.start + 1:t.end - 1])
+                } else {
+                    scratch = seq_new()
+                    let decoded = decode_string(input[t.start + 1:t.end - 1], &mut scratch)
+                    off = intern(&mut doc, &scratch)
+                }
+                if reject {
+                    put(&mut keypos, top, t.start)
+                }
+                put(&mut pending, top, off)
+                top += 1
+                continue
+            }
+            EndArray => {
+                let id = frames[2 * depth - 2]
+                let base = frames[2 * depth - 1]
+                depth -= 1
+                let count = top - base
+                if count > 0 {
+                    push(doc.links, count)
+                    push(doc.links, -1)
+                    doc.nodes[id].a = len(doc.links)
+                    doc.nodes[id].b = count
+                    for i in base..top {
+                        push(doc.links, pending[i])
+                    }
+                }
+                top = base
+                continue
+            }
+            EndObject => {
+                let id = frames[2 * depth - 2]
+                let base = frames[2 * depth - 1]
+                depth -= 1
+                let count = (top - base) / 2
+                if count > 0 {
+                    push(doc.links, count)
+                    push(doc.links, -1)
+                    doc.nodes[id].a = len(doc.links)
+                    doc.nodes[id].b = count
+                    for i in base..top {
+                        push(doc.links, pending[i])
+                    }
+                    var dup = -1
+                    if count > index_threshold() {
+                        dup = reindex(&mut doc, id, policy)
+                    } else if count > 1 {
+                        dup = dedupe_small(&mut doc, id, policy)
+                    }
+                    if dup >= 0 {
+                        return Result::Err(locate(input, ErrorKind::DuplicateKey, keypos[base + 2 * dup]))
+                    }
+                }
+                top = base
+                continue
+            }
+            BeginObject => {
+                tag = t_object()
+            }
+            BeginArray => {
+                tag = t_array()
+            }
+            String => {
+                tag = t_string()
+            }
+            Number => {
+                tag = t_int()
+            }
+            True => {
+                tag = t_true()
+            }
+            False => {
+                tag = t_false()
+            }
+            Null => {
+                tag = t_null()
+            }
+        }
+        // A value starts here.
+        let id = len(doc.nodes)
+        if id >= options.max_nodes {
+            return Result::Err(locate(input, ErrorKind::TooManyNodes, t.start))
+        }
+        if depth > 0 {
+            if reject {
+                put(&mut keypos, top, 0)
+            }
+            put(&mut pending, top, id)
+            top += 1
+        }
+        if tag == t_object() || tag == t_array() {
+            push(doc.nodes, Node { tag: tag, a: -1, b: 0 })
+            put(&mut frames, 2 * depth, id)
+            put(&mut frames, 2 * depth + 1, top)
+            depth += 1
+        } else if tag == t_string() {
+            let start = len(doc.text)
+            if t.plain {
+                std::append_byte_slice(&mut doc.text, input[t.start + 1:t.end - 1])
+            } else {
+                let decoded = decode_string(input[t.start + 1:t.end - 1], &mut doc.text)
+            }
+            push(doc.nodes, Node { tag: tag, a: start, b: len(doc.text) - start })
+        } else if tag == t_int() {
+            let s = input[t.start:t.end]
+            var is_int = false
+            if t.plain {
+                match std::parse_i64_decimal(s) {
+                    Some(v) => {
+                        if v != 0 || s[0] != '-' {
+                            is_int = true
+                            push(doc.nodes, Node { tag: t_int(), a: low_half(v), b: high_half(v) })
+                        }
+                    }
+                    None => { }
+                }
+            }
+            if !is_int {
+                // The value is computed here only to reject a number that
+                // is too large; `float_value` computes it again on demand.
+                match std::parse_f64(s) {
+                    Some(x) => {
+                        push(doc.nodes, Node { tag: t_float(), a: 0, b: len(doc.text) })
+                        put_len(&mut doc.text, len(s))
+                        std::append_byte_slice(&mut doc.text, s)
+                    }
+                    None => {
+                        return Result::Err(locate(input, ErrorKind::NumberOutOfRange, t.start))
+                    }
+                }
+            }
+        } else {
+            push(doc.nodes, Node { tag: tag, a: 0, b: 0 })
+        }
+    }
+    return Result::Ok(doc)
+}
+
+/// Appends a one-line English description of `e` to `out`, such as `line 3, column 7: expected a comma or the end of the array or object`, without a newline.
+pub fn append_error(out: &mut bytes, e: ParseError) {
+    std::append_str(out, "line ")
+    std::append_i64_decimal(out, e.line as i64)
+    std::append_str(out, ", column ")
+    std::append_i64_decimal(out, e.column as i64)
+    std::append_str(out, ": ")
+    match e.kind {
+        UnexpectedEnd => { std::append_str(out, "unexpected end of input") }
+        UnexpectedCharacter => { std::append_str(out, "unexpected character") }
+        TrailingCharacters => { std::append_str(out, "unexpected characters after the value") }
+        InvalidLiteral => { std::append_str(out, "invalid literal (expected true, false or null)") }
+        InvalidNumber => { std::append_str(out, "invalid number") }
+        NumberOutOfRange => { std::append_str(out, "number too large") }
+        UnterminatedString => { std::append_str(out, "unterminated string") }
+        ControlCharacter => { std::append_str(out, "control character in a string") }
+        InvalidEscape => { std::append_str(out, "invalid escape sequence") }
+        LoneSurrogate => { std::append_str(out, "escape for half of a surrogate pair") }
+        InvalidUtf8 => { std::append_str(out, "invalid UTF-8") }
+        ExpectedKey => { std::append_str(out, "expected a string key") }
+        ExpectedColon => { std::append_str(out, "expected a colon after the key") }
+        ExpectedCommaOrEnd => { std::append_str(out, "expected a comma or the end of the array or object") }
+        TrailingComma => { std::append_str(out, "trailing comma") }
+        UnterminatedComment => { std::append_str(out, "unterminated comment") }
+        DuplicateKey => { std::append_str(out, "duplicate key") }
+        TooDeep => { std::append_str(out, "nesting too deep") }
+        TooManyNodes => { std::append_str(out, "too many values") }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reading a document
+// ---------------------------------------------------------------------------
+
+/// The kind of node `id`, or `Kind::Missing` when `id` names no node. Constant time.
+pub fn kind(doc: &Document, id: i32) -> Kind {
+    if !valid(doc, id) {
+        return Kind::Missing
+    }
+    let tag = doc.nodes[id].tag
+    if tag == t_null() {
+        return Kind::Null
+    }
+    if tag == t_false() || tag == t_true() {
+        return Kind::Bool
+    }
+    if tag == t_int() {
+        return Kind::Integer
+    }
+    if tag == t_float() {
+        return Kind::Float
+    }
+    if tag == t_string() {
+        return Kind::String
+    }
+    if tag == t_array() {
+        return Kind::Array
+    }
+    return Kind::Object
+}
+
+/// The number of nodes the document holds, including any that were removed or replaced and are no longer reachable. Ids run from 0 to one less than this.
+pub fn node_count(doc: &Document) -> i32 {
+    return len(doc.nodes)
+}
+
+/// The bytes of memory the document's contents occupy: 12 per node, 4 per link and index entry, 8 per float, and the text. Unused capacity of the underlying buffers (up to as much again) is not counted.
+pub fn memory_used(doc: &Document) -> i64 {
+    var total = (len(doc.nodes) as i64) * 12
+    total += ((len(doc.links) as i64) + (len(doc.slots) as i64) + (len(doc.key_cache) as i64)) * 4
+    total += (len(doc.floats) as i64) * 8
+    total += len(doc.text) as i64
+    return total
+}
+
+/// Whether node `id` is `null`. False for every other kind and for a missing node.
+pub fn is_null(doc: &Document, id: i32) -> bool {
+    return has_tag(doc, id, t_null())
+}
+
+/// The value of a `Bool` node, else `None`.
+pub fn as_bool(doc: &Document, id: i32) -> Option<bool> {
+    if has_tag(doc, id, t_true()) {
+        return Option::Some(true)
+    }
+    if has_tag(doc, id, t_false()) {
+        return Option::Some(false)
+    }
+    return Option::None
+}
+
+/// The value of an `Integer` node, else `None`. A `Float` is never converted, even when it is a whole number such as `1.0` or `1e3`: use `as_f64`.
+pub fn as_i64(doc: &Document, id: i32) -> Option<i64> {
+    if !has_tag(doc, id, t_int()) {
+        return Option::None
+    }
+    let nd = doc.nodes[id]
+    return Option::Some(join_halves(nd.a, nd.b))
+}
+
+/// The value of a `Float` node, or of an `Integer` node converted to the nearest `f64`; else `None`. A parsed `Float` is kept as its source text and converted here, correctly rounded, on each call: time linear in the length of that text (about 0.1 microseconds for a number of ordinary length).
+pub fn as_f64(doc: &Document, id: i32) -> Option<f64> {
+    if !valid(doc, id) {
+        return Option::None
+    }
+    let nd = doc.nodes[id]
+    if nd.tag == t_float() {
+        return Option::Some(float_value(doc, nd))
+    }
+    if nd.tag == t_int() {
+        return Option::Some(join_halves(nd.a, nd.b) as f64)
+    }
+    return Option::None
+}
+
+/// Appends the text of a number node to `out` and returns true: for a parsed number exactly the digits of the source (so an integer beyond `i64` or a long decimal is not lost), for a number set by hand its decimal or shortest round-trip form. Returns false and appends nothing for any other node and for NaN or an infinity.
+pub fn number_text(doc: &Document, id: i32, out: &mut bytes) -> bool {
+    if !valid(doc, id) {
+        return false
+    }
+    let nd = doc.nodes[id]
+    if nd.tag == t_int() {
+        std::append_i64_decimal(out, join_halves(nd.a, nd.b))
+        return true
+    }
+    if nd.tag != t_float() {
+        return false
+    }
+    if nd.b >= 0 {
+        let l = get_len(&doc.text, nd.b)
+        let s = nd.b + len_size(l)
+        std::append_byte_slice(out, doc.text[s:s + l])
+        return true
+    }
+    let x = doc.floats[nd.a]
+    if !is_finite(x) {
+        return false
+    }
+    std::append_f64(out, x)
+    return true
+}
+
+/// The length in bytes of a `String` node's value, or -1 for any other node.
+pub fn string_len(doc: &Document, id: i32) -> i32 {
+    if !has_tag(doc, id, t_string()) {
+        return -1
+    }
+    return doc.nodes[id].b
+}
+
+/// Appends a `String` node's value (UTF-8, escapes already decoded) to `out` and returns true; returns false and appends nothing for any other node.
+pub fn string_copy(doc: &Document, id: i32, out: &mut bytes) -> bool {
+    if !has_tag(doc, id, t_string()) {
+        return false
+    }
+    let nd = doc.nodes[id]
+    std::append_byte_slice(out, doc.text[nd.a:nd.a + nd.b])
+    return true
+}
+
+/// Whether node `id` is a `String` whose value is exactly `text`.
+pub fn string_eq(doc: &Document, id: i32, text: &str) -> bool {
+    if !has_tag(doc, id, t_string()) {
+        return false
+    }
+    let nd = doc.nodes[id]
+    return std::bytes_eq_str(doc.text[nd.a:nd.a + nd.b], text)
+}
+
+/// The number of elements of an `Array` node; 0 for any other node.
+pub fn array_len(doc: &Document, id: i32) -> i32 {
+    if !has_tag(doc, id, t_array()) {
+        return 0
+    }
+    return doc.nodes[id].b
+}
+
+/// The id of element `i` (from 0) of an `Array` node, or -1 when `id` is not an array or `i` is out of range. Constant time.
+pub fn array_at(doc: &Document, id: i32, i: i32) -> i32 {
+    if !has_tag(doc, id, t_array()) {
+        return -1
+    }
+    let nd = doc.nodes[id]
+    if i < 0 || i >= nd.b {
+        return -1
+    }
+    return doc.links[nd.a + i]
+}
+
+/// The number of members of an `Object` node; 0 for any other node.
+pub fn object_len(doc: &Document, id: i32) -> i32 {
+    if !has_tag(doc, id, t_object()) {
+        return 0
+    }
+    return doc.nodes[id].b
+}
+
+/// Appends the key of member `i` (from 0, in stored order) of an `Object` node to `out` and returns true; returns false and appends nothing when `id` is not an object or `i` is out of range.
+pub fn object_key_at(doc: &Document, id: i32, i: i32, out: &mut bytes) -> bool {
+    if !has_tag(doc, id, t_object()) {
+        return false
+    }
+    let nd = doc.nodes[id]
+    if i < 0 || i >= nd.b {
+        return false
+    }
+    let off = doc.links[nd.a + 2 * i]
+    let l = get_len(&doc.text, off)
+    let s = off + len_size(l)
+    std::append_byte_slice(out, doc.text[s:s + l])
+    return true
+}
+
+/// The id of the value of member `i` of an `Object` node, or -1 when `id` is not an object or `i` is out of range. Constant time.
+pub fn object_value_at(doc: &Document, id: i32, i: i32) -> i32 {
+    if !has_tag(doc, id, t_object()) {
+        return -1
+    }
+    let nd = doc.nodes[id]
+    if i < 0 || i >= nd.b {
+        return -1
+    }
+    return doc.links[nd.a + 2 * i + 1]
+}
+
+/// The id of the value of the member of object `object` whose key is exactly `key`, or -1 when there is none or `object` is not an object. An object with at most 8 members is searched member by member; a larger one through its hash index, in expected constant time plus the key's length.
+pub fn get(doc: &Document, object: i32, key: &str) -> i32 {
+    if !has_tag(doc, object, t_object()) {
+        return -1
+    }
+    let m = find_member_str(doc, object, key)
+    if m < 0 {
+        return -1
+    }
+    return doc.links[doc.nodes[object].a + 2 * m + 1]
+}
+
+/// `get` with the key given as bytes, for a key that comes from data.
+pub fn get_bytes(doc: &Document, object: i32, key: &[u8]) -> i32 {
+    if !has_tag(doc, object, t_object()) {
+        return -1
+    }
+    let m = find_member(doc, object, key)
+    if m < 0 {
+        return -1
+    }
+    return doc.links[doc.nodes[object].a + 2 * m + 1]
+}
+
+// A decimal array index with no sign: the value, or -1 when `s` is empty,
+// has another character, or is too large to be an index.
+fn parse_index(s: &[u8]) -> i32 {
+    let n = len(s)
+    if n == 0 || n > 10 {
+        return -1
+    }
+    var v: i64 = 0
+    for c in s {
+        if !is_digit(c) {
+            return -1
+        }
+        v = v * 10 + ((c - '0') as i64)
+    }
+    if v > 2147483647 {
+        return -1
+    }
+    return v as i32
+}
+
+fn path_from(doc: &Document, from: i32, path: &[u8]) -> i32 {
+    if !valid(doc, from) {
+        return -1
+    }
+    let n = len(path)
+    var id = from
+    var i = 0
+    var after_dot = false
+    while i < n {
+        let c = path[i]
+        if c == '.' {
+            if i == 0 || after_dot {
+                return -1
+            }
+            after_dot = true
+            i += 1
+        } else if c == '[' {
+            if after_dot {
+                return -1
+            }
+            var j = i + 1
+            while j < n && path[j] != ']' {
+                j += 1
+            }
+            if j >= n {
+                return -1
+            }
+            id = array_at(doc, id, parse_index(path[i + 1:j]))
+            if id < 0 {
+                return -1
+            }
+            i = j + 1
+        } else {
+            if i > 0 && !after_dot {
+                return -1
+            }
+            var j = i
+            while j < n && path[j] != '.' && path[j] != '[' {
+                j += 1
+            }
+            id = get_bytes(doc, id, path[i:j])
+            if id < 0 {
+                return -1
+            }
+            after_dot = false
+            i = j
+        }
+    }
+    if after_dot {
+        return -1
+    }
+    return id
+}
+
+/// The node reached from the root by a path such as `servers[2].name`: object keys separated by dots, and `[n]` for element `n` of an array. The empty path is the root. Returns -1 when a step does not exist or the path is malformed. A key that contains a dot or a bracket, or is empty, cannot be written this way: use `pointer` or `get`.
+pub fn get_path(doc: &Document, path: &str) -> i32 {
+    return path_from(doc, 0, &std::bytes_from_str(path))
+}
+
+/// `get_path` starting from node `from` instead of the root.
+pub fn get_path_from(doc: &Document, from: i32, path: &str) -> i32 {
+    return path_from(doc, from, &std::bytes_from_str(path))
+}
+
+/// The node a JSON Pointer (RFC 6901) names, from the root: `/a/b/2`, with `~1` for a slash and `~0` for a tilde inside a key. The empty pointer is the root. An array is indexed by a decimal number without leading zeros. Returns -1 when the pointer names nothing (including the index `-`), does not start with a slash, or has a `~` not followed by 0 or 1. The URI fragment form (`#/a`) is not decoded.
+pub fn pointer(doc: &Document, pointer: &str) -> i32 {
+    return pointer_from(doc, 0, &std::bytes_from_str(pointer))
+}
+
+/// `pointer` with the pointer given as bytes and evaluated from node `from` instead of the root.
+pub fn pointer_from(doc: &Document, from: i32, pointer: &[u8]) -> i32 {
+    if !valid(doc, from) {
+        return -1
+    }
+    let n = len(pointer)
+    var id = from
+    var i = 0
+    while i < n {
+        if pointer[i] != '/' {
+            return -1
+        }
+        let start = i + 1
+        var j = start
+        var escaped = false
+        while j < n && pointer[j] != '/' {
+            if pointer[j] == '~' {
+                escaped = true
+            }
+            j += 1
+        }
+        let tag = doc.nodes[id].tag
+        if tag == t_array() {
+            if j - start > 1 && pointer[start] == '0' {
+                return -1
+            }
+            id = array_at(doc, id, parse_index(pointer[start:j]))
+        } else if tag != t_object() {
+            return -1
+        } else if !escaped {
+            id = get_bytes(doc, id, pointer[start:j])
+        } else {
+            var key: bytes = seq_new()
+            var k = start
+            while k < j {
+                if pointer[k] != '~' {
+                    push(key, pointer[k])
+                    k += 1
+                } else if k + 1 < j && pointer[k + 1] == '0' {
+                    push(key, '~')
+                    k += 2
+                } else if k + 1 < j && pointer[k + 1] == '1' {
+                    push(key, '/')
+                    k += 2
+                } else {
+                    return -1
+                }
+            }
+            id = get_bytes(doc, id, &key)
+        }
+        if id < 0 {
+            return -1
+        }
+        i = j
+    }
+    return id
+}
+
+/// Appends one reference token to a JSON Pointer being built in `out`: a slash, then `token` with `~` written as `~0` and `/` as `~1`. Appending the tokens `a/b` and `2` to an empty buffer gives `/a~1b/2`.
+pub fn pointer_push(out: &mut bytes, token: &[u8]) {
+    push(out, '/')
+    for c in token {
+        if c == '~' {
+            std::append_str(out, "~0")
+        } else if c == '/' {
+            std::append_str(out, "~1")
+        } else {
+            push(out, c)
+        }
+    }
+}
+
+/// The `Integer` at `path` (as for `get_path_from`) below node `from`, or `default` when there is no such node or it is not an `Integer`.
+pub fn i64_or(doc: &Document, from: i32, path: &str, default: i64) -> i64 {
+    match as_i64(doc, get_path_from(doc, from, path)) {
+        Some(v) => { return v }
+        None => { return default }
+    }
+}
+
+/// The number at `path` below node `from` as an `f64` (an `Integer` is converted), or `default` when there is no such node or it is not a number.
+pub fn f64_or(doc: &Document, from: i32, path: &str, default: f64) -> f64 {
+    match as_f64(doc, get_path_from(doc, from, path)) {
+        Some(v) => { return v }
+        None => { return default }
+    }
+}
+
+/// The `Bool` at `path` below node `from`, or `default` when there is no such node or it is not a `Bool`.
+pub fn bool_or(doc: &Document, from: i32, path: &str, default: bool) -> bool {
+    match as_bool(doc, get_path_from(doc, from, path)) {
+        Some(v) => { return v }
+        None => { return default }
+    }
+}
+
+/// Appends the `String` at `path` below node `from` to `out` and returns true; when there is no such node or it is not a `String`, appends `default` and returns false.
+pub fn string_or(doc: &Document, from: i32, path: &str, default: &str, out: &mut bytes) -> bool {
+    if string_copy(doc, get_path_from(doc, from, path), out) {
+        return true
+    }
+    std::append_str(out, default)
+    return false
+}
+
+// Whether two number nodes hold the same value. An integer and a float are
+// equal when the float is that whole number exactly.
+fn numbers_equal(a: &Document, x: Node, b: &Document, y: Node) -> bool {
+    if x.tag == t_int() && y.tag == t_int() {
+        return x.a == y.a && x.b == y.b
+    }
+    if x.tag == t_float() && y.tag == t_float() {
+        return float_value(a, x) == float_value(b, y)
+    }
+    var whole = join_halves(x.a, x.b)
+    var f = 0.0
+    if x.tag == t_int() {
+        f = float_value(b, y)
+    } else {
+        whole = join_halves(y.a, y.b)
+        f = float_value(a, x)
+    }
+    if !is_finite(f) || std::floor(f) != f {
+        return false
+    }
+    if f < -9223372036854775808.0 || f >= 9223372036854775808.0 {
+        return false
+    }
+    return (f as i64) == whole
+}
+
+/// Whether the value at `ida` in `a` and the value at `idb` in `b` are the same JSON value: the same kind and content, arrays element by element, objects by key regardless of member order, and numbers by value (`1`, `1.0` and `1e0` are equal; two numbers that round to the same `f64` are equal; NaN equals nothing). False when either id names no node. Linear in the smaller value, given that key hashes spread.
+pub fn equal(a: &Document, ida: i32, b: &Document, idb: i32) -> bool {
+    if !valid(a, ida) || !valid(b, idb) {
+        return false
+    }
+    var stack: [i32] = seq_new()
+    push(stack, ida)
+    push(stack, idb)
+    var top = 2
+    while top > 0 {
+        top -= 2
+        let ia = stack[top]
+        let ib = stack[top + 1]
+        let x = a.nodes[ia]
+        let y = b.nodes[ib]
+        let x_num = x.tag == t_int() || x.tag == t_float()
+        let y_num = y.tag == t_int() || y.tag == t_float()
+        if x_num || y_num {
+            if !x_num || !y_num || !numbers_equal(a, x, b, y) {
+                return false
+            }
+            continue
+        }
+        if x.tag != y.tag {
+            return false
+        }
+        if x.tag == t_string() {
+            if x.b != y.b || !std::bytes_eq(a.text[x.a:x.a + x.b], b.text[y.a:y.a + y.b]) {
+                return false
+            }
+        } else if x.tag == t_array() {
+            if x.b != y.b {
+                return false
+            }
+            for i in 0..x.b {
+                put(&mut stack, top, a.links[x.a + i])
+                put(&mut stack, top + 1, b.links[y.a + i])
+                top += 2
+            }
+        } else if x.tag == t_object() {
+            if x.b != y.b {
+                return false
+            }
+            for i in 0..x.b {
+                let off = a.links[x.a + 2 * i]
+                let l = get_len(&a.text, off)
+                let s = off + len_size(l)
+                let m = find_member(b, ib, a.text[s:s + l])
+                if m < 0 {
+                    return false
+                }
+                put(&mut stack, top, a.links[x.a + 2 * i + 1])
+                put(&mut stack, top + 1, b.links[y.a + 2 * m + 1])
+                top += 2
+            }
+        }
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Building and changing a document
+// ---------------------------------------------------------------------------
+
+/// A document whose top-level value (id 0) is `null`. Give it a value with a `set_*` function: `set_object(&mut doc, 0)`.
+pub fn new_document() -> Document {
+    var doc = empty_document()
+    push(doc.nodes, Node { tag: t_null(), a: 0, b: 0 })
+    return doc
+}
+
+/// Makes node `id` `null`, whatever it was, and returns true; false when `id` names no node. As with every `set_*` function the id stays valid and keeps its place in its parent; what the node held before is no longer reachable.
+pub fn set_null(doc: &mut Document, id: i32) -> bool {
+    if !valid(doc, id) {
+        return false
+    }
+    doc.nodes[id] = Node { tag: t_null(), a: 0, b: 0 }
+    return true
+}
+
+/// Makes node `id` the boolean `value`; false when `id` names no node.
+pub fn set_bool(doc: &mut Document, id: i32, value: bool) -> bool {
+    if !valid(doc, id) {
+        return false
+    }
+    var tag = t_false()
+    if value {
+        tag = t_true()
+    }
+    doc.nodes[id] = Node { tag: tag, a: 0, b: 0 }
+    return true
+}
+
+/// Makes node `id` the integer `value`; false when `id` names no node.
+pub fn set_i64(doc: &mut Document, id: i32, value: i64) -> bool {
+    if !valid(doc, id) {
+        return false
+    }
+    doc.nodes[id] = Node { tag: t_int(), a: low_half(value), b: high_half(value) }
+    return true
+}
+
+/// Makes node `id` the float `value`; false when `id` names no node or the document is full. NaN and the infinities can be stored, but `serialize` reports them unless told to write `null`.
+pub fn set_f64(doc: &mut Document, id: i32, value: f64) -> bool {
+    if !valid(doc, id) || len(doc.floats) >= max_entries() {
+        return false
+    }
+    doc.nodes[id] = Node { tag: t_float(), a: len(doc.floats), b: -1 }
+    push(doc.floats, value)
+    return true
+}
+
+/// Makes node `id` the string `value`; false when `id` names no node or the document's text would pass 2 GiB.
+pub fn set_str(doc: &mut Document, id: i32, value: &str) -> bool {
+    if !valid(doc, id) || !text_room(doc, len(value)) {
+        return false
+    }
+    let start = len(doc.text)
+    std::append_str(&mut doc.text, value)
+    doc.nodes[id] = Node { tag: t_string(), a: start, b: len(value) }
+    return true
+}
+
+/// Makes node `id` the string `value`, given as bytes; false, changing nothing, when `value` is not valid UTF-8, `id` names no node or the document's text would pass 2 GiB.
+pub fn set_string(doc: &mut Document, id: i32, value: &[u8]) -> bool {
+    if !valid(doc, id) || !text_room(doc, len(value)) || !valid_utf8(value) {
+        return false
+    }
+    let start = len(doc.text)
+    std::append_byte_slice(&mut doc.text, value)
+    doc.nodes[id] = Node { tag: t_string(), a: start, b: len(value) }
+    return true
+}
+
+/// Makes node `id` an empty array; false when `id` names no node.
+pub fn set_array(doc: &mut Document, id: i32) -> bool {
+    if !valid(doc, id) {
+        return false
+    }
+    doc.nodes[id] = Node { tag: t_array(), a: -1, b: 0 }
+    return true
+}
+
+/// Makes node `id` an empty object; false when `id` names no node.
+pub fn set_object(doc: &mut Document, id: i32) -> bool {
+    if !valid(doc, id) {
+        return false
+    }
+    doc.nodes[id] = Node { tag: t_object(), a: -1, b: 0 }
+    return true
+}
+
+/// The id of the value of member `key` of object `object`, adding the member with a `null` value at the end when the object has none. Returns -1 when `object` is not an object, `key` is not valid UTF-8, or the document is full. This is the general way to set a member whose key comes from data: follow it with a `set_*` call. Expected constant time (amortised) plus the key's length.
+pub fn object_member(doc: &mut Document, object: i32, key: &[u8]) -> i32 {
+    if !has_tag(doc, object, t_object()) {
+        return -1
+    }
+    let m = find_member(doc, object, key)
+    if m >= 0 {
+        return doc.links[doc.nodes[object].a + 2 * m + 1]
+    }
+    if !valid_utf8(key) {
+        return -1
+    }
+    return add_member(doc, object, key)
+}
+
+fn member_str(doc: &mut Document, object: i32, key: &str) -> i32 {
+    if !has_tag(doc, object, t_object()) {
+        return -1
+    }
+    let m = find_member_str(doc, object, key)
+    if m >= 0 {
+        return doc.links[doc.nodes[object].a + 2 * m + 1]
+    }
+    return add_member(doc, object, &std::bytes_from_str(key))
+}
+
+/// Sets member `key` of object `object` to `null`, replacing the value of an existing member in place or adding a member at the end. Returns the id of the value, or -1 when `object` is not an object or the document is full. The other `object_set_*` functions behave the same way.
+pub fn object_set_null(doc: &mut Document, object: i32, key: &str) -> i32 {
+    let id = member_str(doc, object, key)
+    let done = set_null(doc, id)
+    return id
+}
+
+/// Sets member `key` of object `object` to the boolean `value`; returns the value's id or -1.
+pub fn object_set_bool(doc: &mut Document, object: i32, key: &str, value: bool) -> i32 {
+    let id = member_str(doc, object, key)
+    let done = set_bool(doc, id, value)
+    return id
+}
+
+/// Sets member `key` of object `object` to the integer `value`; returns the value's id or -1.
+pub fn object_set_i64(doc: &mut Document, object: i32, key: &str, value: i64) -> i32 {
+    let id = member_str(doc, object, key)
+    let done = set_i64(doc, id, value)
+    return id
+}
+
+/// Sets member `key` of object `object` to the float `value`; returns the value's id or -1.
+pub fn object_set_f64(doc: &mut Document, object: i32, key: &str, value: f64) -> i32 {
+    let id = member_str(doc, object, key)
+    if !set_f64(doc, id, value) {
+        return -1
+    }
+    return id
+}
+
+/// Sets member `key` of object `object` to the string `value`; returns the value's id or -1.
+pub fn object_set_str(doc: &mut Document, object: i32, key: &str, value: &str) -> i32 {
+    let id = member_str(doc, object, key)
+    if !set_str(doc, id, value) {
+        return -1
+    }
+    return id
+}
+
+/// Sets member `key` of object `object` to a new empty array and returns the array's id, or -1.
+pub fn object_set_array(doc: &mut Document, object: i32, key: &str) -> i32 {
+    let id = member_str(doc, object, key)
+    let done = set_array(doc, id)
+    return id
+}
+
+/// Sets member `key` of object `object` to a new empty object and returns the new object's id, or -1.
+pub fn object_set_object(doc: &mut Document, object: i32, key: &str) -> i32 {
+    let id = member_str(doc, object, key)
+    let done = set_object(doc, id)
+    return id
+}
+
+/// Removes the member `key` from object `object`, keeping the order of the others; false when there is no such member. Linear in the number of members.
+pub fn object_remove(doc: &mut Document, object: i32, key: &str) -> bool {
+    if !has_tag(doc, object, t_object()) {
+        return false
+    }
+    let m = find_member_str(doc, object, key)
+    return object_remove_at(doc, object, m)
+}
+
+/// Removes member `i` (from 0) of object `object`, keeping the order of the others; false when `object` is not an object or `i` is out of range. Linear in the number of members.
+pub fn object_remove_at(doc: &mut Document, object: i32, i: i32) -> bool {
+    if !has_tag(doc, object, t_object()) {
+        return false
+    }
+    let nd = doc.nodes[object]
+    if i < 0 || i >= nd.b {
+        return false
+    }
+    for k in 2 * i..2 * nd.b - 2 {
+        let v = doc.links[nd.a + k + 2]
+        doc.links[nd.a + k] = v
+    }
+    doc.nodes[object].b = nd.b - 1
+    if doc.links[nd.a - 1] >= 0 {
+        let rebuilt = reindex(doc, object, dup_last())
+    }
+    return true
+}
+
+fn pushed(doc: &mut Document, array: i32) -> i32 {
+    if !has_tag(doc, array, t_array()) {
+        return -1
+    }
+    let count = doc.nodes[array].b
+    return add_element(doc, array, count)
+}
+
+/// Appends `null` to array `array` and returns the new element's id, or -1 when `array` is not an array or the document is full. Amortised constant time, as for the other `array_push_*` functions.
+pub fn array_push_null(doc: &mut Document, array: i32) -> i32 {
+    return pushed(doc, array)
+}
+
+/// Appends the boolean `value` to array `array`; returns the new element's id or -1.
+pub fn array_push_bool(doc: &mut Document, array: i32, value: bool) -> i32 {
+    let id = pushed(doc, array)
+    let done = set_bool(doc, id, value)
+    return id
+}
+
+/// Appends the integer `value` to array `array`; returns the new element's id or -1.
+pub fn array_push_i64(doc: &mut Document, array: i32, value: i64) -> i32 {
+    let id = pushed(doc, array)
+    let done = set_i64(doc, id, value)
+    return id
+}
+
+/// Appends the float `value` to array `array`; returns the new element's id or -1.
+pub fn array_push_f64(doc: &mut Document, array: i32, value: f64) -> i32 {
+    let id = pushed(doc, array)
+    if !set_f64(doc, id, value) {
+        return -1
+    }
+    return id
+}
+
+/// Appends the string `value` to array `array`; returns the new element's id or -1.
+pub fn array_push_str(doc: &mut Document, array: i32, value: &str) -> i32 {
+    let id = pushed(doc, array)
+    if !set_str(doc, id, value) {
+        return -1
+    }
+    return id
+}
+
+/// Appends a new empty array to array `array` and returns the new array's id, or -1.
+pub fn array_push_array(doc: &mut Document, array: i32) -> i32 {
+    let id = pushed(doc, array)
+    let done = set_array(doc, id)
+    return id
+}
+
+/// Appends a new empty object to array `array` and returns the object's id, or -1.
+pub fn array_push_object(doc: &mut Document, array: i32) -> i32 {
+    let id = pushed(doc, array)
+    let done = set_object(doc, id)
+    return id
+}
+
+/// Inserts a `null` element at position `i` of array `array` (0 to its length, which appends), moving later elements up, and returns its id; -1 when `array` is not an array, `i` is out of range or the document is full. Follow it with a `set_*` call. Linear in the elements moved.
+pub fn array_insert(doc: &mut Document, array: i32, i: i32) -> i32 {
+    if !has_tag(doc, array, t_array()) {
+        return -1
+    }
+    if i < 0 || i > doc.nodes[array].b {
+        return -1
+    }
+    return add_element(doc, array, i)
+}
+
+/// Removes element `i` (from 0) of array `array`, moving later elements down; false when `array` is not an array or `i` is out of range. Linear in the elements moved.
+pub fn array_remove(doc: &mut Document, array: i32, i: i32) -> bool {
+    if !has_tag(doc, array, t_array()) {
+        return false
+    }
+    let nd = doc.nodes[array]
+    if i < 0 || i >= nd.b {
+        return false
+    }
+    for k in i..nd.b - 1 {
+        let v = doc.links[nd.a + k + 1]
+        doc.links[nd.a + k] = v
+    }
+    doc.nodes[array].b = nd.b - 1
+    return true
+}
+
+/// Replaces the value of node `dst_id` in `dst` with a deep copy of the value at `src_id` in `src`, and returns true. Returns false when either id names no node, or when `dst` fills up part-way, which leaves `dst_id` `null`. Linear in the value copied. Copying the root of a much-edited document into a new one leaves the unreachable nodes behind.
+pub fn copy(dst: &mut Document, dst_id: i32, src: &Document, src_id: i32) -> bool {
+    if !valid(dst, dst_id) || !valid(src, src_id) {
+        return false
+    }
+    var stack: [i32] = seq_new()
+    push(stack, src_id)
+    push(stack, dst_id)
+    var top = 2
+    while top > 0 {
+        top -= 2
+        let s = stack[top]
+        let d = stack[top + 1]
+        let nd = src.nodes[s]
+        if nd.tag == t_float() {
+            if nd.b >= 0 {
+                let l = get_len(&src.text, nd.b)
+                let from = nd.b + len_size(l)
+                if !text_room(dst, l) {
+                    return copy_failed(dst, dst_id)
+                }
+                dst.nodes[d] = Node { tag: t_float(), a: 0, b: len(dst.text) }
+                put_len(&mut dst.text, l)
+                std::append_byte_slice(&mut dst.text, src.text[from:from + l])
+            } else {
+                if len(dst.floats) >= max_entries() {
+                    return copy_failed(dst, dst_id)
+                }
+                dst.nodes[d] = Node { tag: t_float(), a: len(dst.floats), b: -1 }
+                push(dst.floats, src.floats[nd.a])
+            }
+        } else if nd.tag == t_string() {
+            if !text_room(dst, nd.b) {
+                return copy_failed(dst, dst_id)
+            }
+            let start = len(dst.text)
+            std::append_byte_slice(&mut dst.text, src.text[nd.a:nd.a + nd.b])
+            dst.nodes[d] = Node { tag: t_string(), a: start, b: nd.b }
+        } else if nd.tag == t_array() || nd.tag == t_object() {
+            if nd.b == 0 {
+                dst.nodes[d] = Node { tag: nd.tag, a: -1, b: 0 }
+                continue
+            }
+            let step = stride(nd.tag)
+            let room = (max_entries() as i64) - (nd.b as i64) * 2 - 2
+            if (len(dst.nodes) as i64) > room || (len(dst.links) as i64) > room {
+                return copy_failed(dst, dst_id)
+            }
+            let first = len(dst.nodes)
+            for i in 0..nd.b {
+                push(dst.nodes, Node { tag: t_null(), a: 0, b: 0 })
+            }
+            push(dst.links, nd.b)
+            push(dst.links, -1)
+            let a = len(dst.links)
+            for i in 0..nd.b {
+                if step == 2 {
+                    let off = src.links[nd.a + 2 * i]
+                    let l = get_len(&src.text, off)
+                    let from = off + len_size(l)
+                    if !text_room(dst, l) {
+                        return copy_failed(dst, dst_id)
+                    }
+                    let koff = intern(dst, src.text[from:from + l])
+                    push(dst.links, koff)
+                }
+                push(dst.links, first + i)
+            }
+            dst.nodes[d] = Node { tag: nd.tag, a: a, b: nd.b }
+            if step == 2 && nd.b > index_threshold() {
+                if reindex(dst, d, dup_last()) == -2 {
+                    return copy_failed(dst, dst_id)
+                }
+            }
+            // Pushed last to first, so the children are copied in order.
+            var i = nd.b - 1
+            while i >= 0 {
+                put(&mut stack, top, src.links[nd.a + step * i + step - 1])
+                put(&mut stack, top + 1, first + i)
+                top += 2
+                i -= 1
+            }
+        } else {
+            dst.nodes[d] = nd
+        }
+    }
+    return true
+}
+
+fn copy_failed(dst: &mut Document, dst_id: i32) -> bool {
+    dst.nodes[dst_id] = Node { tag: t_null(), a: 0, b: 0 }
+    return false
+}
+
+/// `copy` within one document: replaces the value of node `dst_id` with a deep copy of the value at `src_id` as it was before the call, so a value can be copied into itself. Costs two copies of the value.
+pub fn copy_within(doc: &mut Document, dst_id: i32, src_id: i32) -> bool {
+    if !valid(doc, dst_id) || !valid(doc, src_id) {
+        return false
+    }
+    var held = new_document()
+    if !copy(&mut held, 0, doc, src_id) {
+        return false
+    }
+    return copy(doc, dst_id, &held, 0)
+}
+
+// ---------------------------------------------------------------------------
+// Serializing
+// ---------------------------------------------------------------------------
+
+// Whether `extra` more bytes fit in an output buffer.
+fn out_room(out: &bytes, extra: i64) -> bool {
+    return (len(out) as i64) + extra <= max_text()
+}
+
+fn append_escape(out: &mut bytes, unit: i32) {
+    push(out, '\\')
+    push(out, 'u')
+    push(out, hex_digit((unit >> 12) & 15))
+    push(out, hex_digit((unit >> 8) & 15))
+    push(out, hex_digit((unit >> 4) & 15))
+    push(out, hex_digit(unit & 15))
+}
+
+// Appends `s` (valid UTF-8) as a JSON string, at most six bytes per byte of
+// `s` plus the quotes.
+fn write_string(out: &mut bytes, s: &[u8], o: &SerializeOptions) {
+    let n = len(s)
+    let wide = o.escape_non_ascii || o.escape_html
+    push(out, '"')
+    var i = 0
+    while i < n {
+        let c = s[i]
+        if c == '"' {
+            std::append_str(out, "\\\"")
+        } else if c == '\\' {
+            std::append_str(out, "\\\\")
+        } else if c == '\n' {
+            std::append_str(out, "\\n")
+        } else if c == '\t' {
+            std::append_str(out, "\\t")
+        } else if c == '\r' {
+            std::append_str(out, "\\r")
+        } else if c == 8 {
+            std::append_str(out, "\\b")
+        } else if c == 12 {
+            std::append_str(out, "\\f")
+        } else if c < 32 {
+            append_escape(out, c as i32)
+        } else if c == '/' && o.escape_slash {
+            std::append_str(out, "\\/")
+        } else if o.escape_html && (c == '<' || c == '>' || c == '&') {
+            append_escape(out, c as i32)
+        } else if c >= 128 && wide {
+            let l = utf8_len(s, i)
+            if l == 0 {
+                push(out, c)
+            } else {
+                let cp = code_point(s, i, l)
+                if !o.escape_non_ascii && cp != 8232 && cp != 8233 {
+                    std::append_byte_slice(out, s[i:i + l])
+                } else if cp < 65536 {
+                    append_escape(out, cp)
+                } else {
+                    append_escape(out, 55296 + ((cp - 65536) >> 10))
+                    append_escape(out, 56320 + ((cp - 65536) & 1023))
+                }
+                i += l - 1
+            }
+        } else {
+            push(out, c)
+        }
+        i += 1
+    }
+    push(out, '"')
+}
+
+fn is_pretty(o: &SerializeOptions) -> bool {
+    return o.indent > 0 || o.indent_tabs
+}
+
+// The bytes one level of indentation takes.
+fn indent_width(o: &SerializeOptions) -> i32 {
+    if o.indent_tabs {
+        return 1
+    }
+    if o.indent > 32 {
+        return 32
+    }
+    if o.indent < 0 {
+        return 0
+    }
+    return o.indent
+}
+
+fn write_newline(out: &mut bytes, o: &SerializeOptions, level: i32) {
+    push(out, '\n')
+    if o.indent_tabs {
+        for i in 0..level {
+            push(out, '\t')
+        }
+    } else {
+        let width = indent_width(o)
+        for i in 0..level {
+            for k in 0..width {
+                push(out, ' ')
+            }
+        }
+    }
+}
+
+// Whether member `i` of the object whose entries start at `a` sorts before
+// member `j`, by the bytes of their keys.
+fn member_before(doc: &Document, a: i32, i: i32, j: i32) -> bool {
+    return compare_keys(doc, doc.links[a + 2 * i], doc.links[a + 2 * j]) < 0
+}
+
+// Sorts `order[base..base + count]`, which holds member positions of the
+// object whose entries start at `a`, by key. Heap sort: no recursion, and
+// O(n log n) whatever the input.
+fn sort_members(doc: &Document, a: i32, order: &mut [i32], base: i32, count: i32) {
+    var start = count / 2
+    var end = count
+    while end > 1 {
+        if start > 0 {
+            start -= 1
+        } else {
+            end -= 1
+            swap(order, base, base + end)
+        }
+        var root = start
+        while 2 * root + 1 < end {
+            var child = 2 * root + 1
+            if child + 1 < end && member_before(doc, a, order[base + child], order[base + child + 1]) {
+                child += 1
+            }
+            if !member_before(doc, a, order[base + root], order[base + child]) {
+                break
+            }
+            swap(order, base + root, base + child)
+            root = child
+        }
+    }
+}
+
+fn e_none() -> i32 { return 0 }
+fn e_non_finite() -> i32 { return 1 }
+fn e_too_large() -> i32 { return 2 }
+
+// Appends the value at `id` (a valid id). `level` is the indentation level
+// the value itself sits at. Returns `e_none()` or the reason it stopped,
+// having appended part of the output.
+fn write_tree(doc: &Document, id: i32, o: &SerializeOptions, level: i32, out: &mut bytes) -> i32 {
+    let pretty = is_pretty(o)
+    let width = indent_width(o) as i64
+    let fail_non_finite = match_fail(o.non_finite)
+    // Open containers: id, next entry to write, and where its sorted member
+    // order starts in `order` (-1 when members are written as stored).
+    var stack: [i32] = seq_new()
+    var depth = 0
+    var order: [i32] = seq_new()
+    var order_top = 0
+    var next = id
+    while true {
+        if next >= 0 {
+            let nd = doc.nodes[next]
+            if !out_room(out, 64) {
+                return e_too_large()
+            }
+            if nd.tag == t_null() {
+                std::append_str(out, "null")
+            } else if nd.tag == t_true() {
+                std::append_str(out, "true")
+            } else if nd.tag == t_false() {
+                std::append_str(out, "false")
+            } else if nd.tag == t_int() {
+                std::append_i64_decimal(out, join_halves(nd.a, nd.b))
+            } else if nd.tag == t_float() {
+                if nd.b >= 0 && !o.canonical_numbers {
+                    let l = get_len(&doc.text, nd.b)
+                    let s = nd.b + len_size(l)
+                    if !out_room(out, l as i64) {
+                        return e_too_large()
+                    }
+                    std::append_byte_slice(out, doc.text[s:s + l])
+                } else {
+                    let x = float_value(doc, nd)
+                    if is_finite(x) {
+                        std::append_f64(out, x)
+                    } else if fail_non_finite {
+                        return e_non_finite()
+                    } else {
+                        std::append_str(out, "null")
+                    }
+                }
+            } else if nd.tag == t_string() {
+                if !out_room(out, (nd.b as i64) * 6 + 2) {
+                    return e_too_large()
+                }
+                write_string(out, doc.text[nd.a:nd.a + nd.b], o)
+            } else if nd.b == 0 {
+                if nd.tag == t_array() {
+                    std::append_str(out, "[]")
+                } else {
+                    std::append_str(out, "{}")
+                }
+            } else {
+                var sorted = -1
+                if nd.tag == t_array() {
+                    push(out, '[')
+                } else {
+                    push(out, '{')
+                    if o.sort_keys {
+                        sorted = order_top
+                        for i in 0..nd.b {
+                            put(&mut order, order_top, i)
+                            order_top += 1
+                        }
+                        sort_members(doc, nd.a, &mut order, sorted, nd.b)
+                    }
+                }
+                put(&mut stack, 3 * depth, next)
+                put(&mut stack, 3 * depth + 1, 0)
+                put(&mut stack, 3 * depth + 2, sorted)
+                depth += 1
+            }
+        }
+        if depth == 0 {
+            break
+        }
+        let cid = stack[3 * depth - 3]
+        let i = stack[3 * depth - 2]
+        let sorted = stack[3 * depth - 1]
+        let cn = doc.nodes[cid]
+        if !out_room(out, 64 + ((level + depth) as i64) * width) {
+            return e_too_large()
+        }
+        if i == cn.b {
+            depth -= 1
+            if sorted >= 0 {
+                order_top = sorted
+            }
+            if pretty {
+                write_newline(out, o, level + depth)
+            }
+            if cn.tag == t_array() {
+                push(out, ']')
+            } else {
+                push(out, '}')
+            }
+            next = -1
+            continue
+        }
+        if i > 0 {
+            push(out, ',')
+        }
+        if pretty {
+            write_newline(out, o, level + depth)
+        }
+        stack[3 * depth - 2] = i + 1
+        if cn.tag == t_array() {
+            next = doc.links[cn.a + i]
+        } else {
+            var m = i
+            if sorted >= 0 {
+                m = order[sorted + i]
+            }
+            let off = doc.links[cn.a + 2 * m]
+            let l = get_len(&doc.text, off)
+            let s = off + len_size(l)
+            if !out_room(out, (l as i64) * 6 + 8) {
+                return e_too_large()
+            }
+            write_string(out, doc.text[s:s + l], o)
+            push(out, ':')
+            if pretty {
+                push(out, ' ')
+            }
+            next = doc.links[cn.a + 2 * m + 1]
+        }
+    }
+    return e_none()
+}
+
+fn match_fail(p: NonFinite) -> bool {
+    match p {
+        Fail => { return true }
+        AsNull => { return false }
+    }
+}
+
+/// Appends the value at `id` to `out` as JSON text, formatted by `options`, and returns `Ok(true)`. On an error nothing is appended: `MissingNode` when `id` names no node, `NonFiniteNumber` for NaN or an infinity under `NonFinite::Fail`, `OutputTooLarge` when `out` would pass 2 GiB. A `Float` is written as its kept source text, or else as the shortest text that reads back to the same `f64` (`0.1`, `100.0`, `1e+21`); with `canonical_numbers` always the latter. `sort_keys` writes members in the byte order of their keys. `escape_non_ascii` writes every character above U+007F as `\uXXXX` (a surrogate pair above U+FFFF), `escape_slash` writes `/` as `\/`, and `escape_html` writes `<`, `>`, `&`, U+2028 and U+2029 as `\uXXXX` so the text can sit inside an HTML script element. The output always parses back to a value `equal` to the one written. Linear time (with `sort_keys`, n log n in the members of each object).
+pub fn serialize(doc: &Document, id: i32, options: &SerializeOptions, out: &mut bytes) -> Result<bool, SerializeError> {
+    if !valid(doc, id) {
+        return Result::Err(SerializeError::MissingNode)
+    }
+    let start = len(out)
+    let code = write_tree(doc, id, options, 0, out)
+    if code == e_none() {
+        return Result::Ok(true)
+    }
+    shrink(out, start)
+    if code == e_non_finite() {
+        return Result::Err(SerializeError::NonFiniteNumber)
+    }
+    return Result::Err(SerializeError::OutputTooLarge)
+}
+
+/// Appends the value at `id` in compact form (`compact_options()`); false, appending nothing, on any `serialize` error.
+pub fn to_compact(doc: &Document, id: i32, out: &mut bytes) -> bool {
+    let options = compact_options()
+    match serialize(doc, id, &options, out) {
+        Ok(done) => { return true }
+        Err(e) => { return false }
+    }
+}
+
+/// Appends the value at `id` indented by two spaces per level (`pretty_options(2)`), without a final newline; false, appending nothing, on any `serialize` error.
+pub fn to_pretty(doc: &Document, id: i32, out: &mut bytes) -> bool {
+    let options = pretty_options(2)
+    match serialize(doc, id, &options, out) {
+        Ok(done) => { return true }
+        Err(e) => { return false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The streaming writer
+// ---------------------------------------------------------------------------
+
+// What a writer expects next.
+fn w_top() -> i32 { return 0 }
+fn w_element() -> i32 { return 1 }
+fn w_key() -> i32 { return 2 }
+fn w_member() -> i32 { return 3 }
+fn w_done() -> i32 { return 4 }
+
+/// A writer that has written nothing, formatting as `options` says (`sort_keys` and `canonical_numbers` do not apply: a writer emits what it is given, in order). Each writing function takes the writer and the output buffer, appends to the buffer, and returns true; the writer never reads the buffer back, so it may be flushed and emptied between calls. A call that would produce malformed JSON appends nothing, returns false and puts the writer in an error state in which every later call also returns false; `writer_error` tells which misuse it was.
+pub fn writer_new(options: &SerializeOptions) -> Writer {
+    return Writer {
+        options: *options,
+        stack: seq_new(),
+        state: w_top(),
+        first: true,
+        error: WriterError::None,
+    }
+}
+
+/// The first misuse or failure of `w`, or `WriterError::None`.
+pub fn writer_error(w: &Writer) -> WriterError {
+    return w.error
+}
+
+/// Whether `w` has failed: true exactly when `writer_error` is not `None`.
+pub fn writer_failed(w: &Writer) -> bool {
+    match w.error {
+        None => { return false }
+        _ => { return true }
+    }
+}
+
+/// The number of containers `w` has open.
+pub fn writer_depth(w: &Writer) -> i32 {
+    return len(w.stack)
+}
+
+/// Whether `w` has written exactly one complete value and nothing is open. When it has not (nothing written yet, or a container still open) this returns false and records `Incomplete`.
+pub fn writer_finish(w: &mut Writer) -> bool {
+    if writer_failed(w) {
+        return false
+    }
+    if w.state != w_done() {
+        w.error = WriterError::Incomplete
+        return false
+    }
+    return true
+}
+
+/// Puts `w` back at the start, with no error and nothing open, keeping its options: ready to write another top-level value, as for JSON Lines output.
+pub fn writer_reset(w: &mut Writer) {
+    w.stack = seq_new()
+    w.state = w_top()
+    w.first = true
+    w.error = WriterError::None
+}
+
+fn writer_fail(w: &mut Writer, e: WriterError) -> bool {
+    w.error = e
+    return false
+}
+
+// Checks that a value may start here and writes the comma and line break
+// that precede it. `extra` is the most bytes the value itself will take.
+fn before_value(w: &mut Writer, out: &mut bytes, extra: i64) -> bool {
+    if writer_failed(w) {
+        return false
+    }
+    if w.state == w_key() {
+        return writer_fail(w, WriterError::ValueWithoutKey)
+    }
+    if w.state == w_done() {
+        return writer_fail(w, WriterError::ValueAfterEnd)
+    }
+    let depth = len(w.stack)
+    if !out_room(out, extra + 8 + (depth as i64) * (indent_width(&w.options) as i64)) {
+        return writer_fail(w, WriterError::OutputTooLarge)
+    }
+    if w.state == w_element() {
+        if !w.first {
+            push(out, ',')
+        }
+        if is_pretty(&w.options) {
+            write_newline(out, &w.options, depth)
+        }
+    }
+    return true
+}
+
+fn after_value(w: &mut Writer) {
+    let depth = len(w.stack)
+    if depth == 0 {
+        w.state = w_done()
+    } else if w.stack[depth - 1] == c_object() {
+        w.state = w_key()
+    } else {
+        w.state = w_element()
+    }
+    w.first = false
+}
+
+/// Starts an object as the next value.
+pub fn begin_object(w: &mut Writer, out: &mut bytes) -> bool {
+    if !before_value(w, out, 1) {
+        return false
+    }
+    push(out, '{')
+    push(w.stack, c_object())
+    w.state = w_key()
+    w.first = true
+    return true
+}
+
+/// Starts an array as the next value.
+pub fn begin_array(w: &mut Writer, out: &mut bytes) -> bool {
+    if !before_value(w, out, 1) {
+        return false
+    }
+    push(out, '[')
+    push(w.stack, c_array())
+    w.state = w_element()
+    w.first = true
+    return true
+}
+
+fn end_container(w: &mut Writer, out: &mut bytes, which: u8) -> bool {
+    if writer_failed(w) {
+        return false
+    }
+    let depth = len(w.stack)
+    if depth == 0 {
+        return writer_fail(w, WriterError::UnbalancedEnd)
+    }
+    if w.stack[depth - 1] != which {
+        return writer_fail(w, WriterError::MismatchedEnd)
+    }
+    if w.state == w_member() {
+        return writer_fail(w, WriterError::KeyWithoutValue)
+    }
+    if !out_room(out, 8 + (depth as i64) * (indent_width(&w.options) as i64)) {
+        return writer_fail(w, WriterError::OutputTooLarge)
+    }
+    if !w.first && is_pretty(&w.options) {
+        write_newline(out, &w.options, depth - 1)
+    }
+    if which == c_object() {
+        push(out, '}')
+    } else {
+        push(out, ']')
+    }
+    let closed = pop(w.stack)
+    after_value(w)
+    return true
+}
+
+/// Ends the innermost open container, which must be an object whose last key has its value. Errors: `UnbalancedEnd` when nothing is open, `MismatchedEnd` when the innermost container is an array, `KeyWithoutValue` after a key.
+pub fn end_object(w: &mut Writer, out: &mut bytes) -> bool {
+    return end_container(w, out, c_object())
+}
+
+/// Ends the innermost open container, which must be an array. Errors: `UnbalancedEnd` when nothing is open, `MismatchedEnd` when the innermost container is an object.
+pub fn end_array(w: &mut Writer, out: &mut bytes) -> bool {
+    return end_container(w, out, c_array())
+}
+
+/// Writes a member key, given as bytes, in the innermost open object; exactly one value must follow. Errors: `KeyNotExpected` outside an object or straight after another key, `InvalidUtf8` when `name` is not valid UTF-8. The writer does not check that keys are unique.
+pub fn key_bytes(w: &mut Writer, out: &mut bytes, name: &[u8]) -> bool {
+    if writer_failed(w) {
+        return false
+    }
+    if w.state != w_key() {
+        return writer_fail(w, WriterError::KeyNotExpected)
+    }
+    if !valid_utf8(name) {
+        return writer_fail(w, WriterError::InvalidUtf8)
+    }
+    let depth = len(w.stack)
+    if !out_room(out, (len(name) as i64) * 6 + 16 + (depth as i64) * (indent_width(&w.options) as i64)) {
+        return writer_fail(w, WriterError::OutputTooLarge)
+    }
+    if !w.first {
+        push(out, ',')
+    }
+    if is_pretty(&w.options) {
+        write_newline(out, &w.options, depth)
+    }
+    write_string(out, name, &w.options)
+    push(out, ':')
+    if is_pretty(&w.options) {
+        push(out, ' ')
+    }
+    w.state = w_member()
+    w.first = false
+    return true
+}
+
+/// Writes a member key in the innermost open object; exactly one value must follow. `KeyNotExpected` outside an object or straight after another key. Copies `name` once; `key_bytes` does not.
+pub fn key(w: &mut Writer, out: &mut bytes, name: &str) -> bool {
+    return key_bytes(w, out, &std::bytes_from_str(name))
+}
+
+/// Writes `null` as the next value. Like every value function it fails with `ValueWithoutKey` inside an object where a key is due, and with `ValueAfterEnd` once the top-level value is complete.
+pub fn value_null(w: &mut Writer, out: &mut bytes) -> bool {
+    if !before_value(w, out, 8) {
+        return false
+    }
+    std::append_str(out, "null")
+    after_value(w)
+    return true
+}
+
+/// Writes `true` or `false` as the next value.
+pub fn value_bool(w: &mut Writer, out: &mut bytes, value: bool) -> bool {
+    if !before_value(w, out, 8) {
+        return false
+    }
+    if value {
+        std::append_str(out, "true")
+    } else {
+        std::append_str(out, "false")
+    }
+    after_value(w)
+    return true
+}
+
+/// Writes an integer as the next value.
+pub fn value_i64(w: &mut Writer, out: &mut bytes, value: i64) -> bool {
+    if !before_value(w, out, 24) {
+        return false
+    }
+    std::append_i64_decimal(out, value)
+    after_value(w)
+    return true
+}
+
+/// Writes a float as the next value, as the shortest text that reads back to the same `f64`. NaN or an infinity fails with `NonFiniteNumber`, or is written as `null` under `NonFinite::AsNull`.
+pub fn value_f64(w: &mut Writer, out: &mut bytes, value: f64) -> bool {
+    if writer_failed(w) {
+        return false
+    }
+    let finite = is_finite(value)
+    if !finite && match_fail(w.options.non_finite) && w.state != w_key() && w.state != w_done() {
+        return writer_fail(w, WriterError::NonFiniteNumber)
+    }
+    if !before_value(w, out, 32) {
+        return false
+    }
+    if finite {
+        std::append_f64(out, value)
+    } else {
+        std::append_str(out, "null")
+    }
+    after_value(w)
+    return true
+}
+
+/// Writes a string, given as bytes, as the next value, escaped as the options say. `InvalidUtf8` when `value` is not valid UTF-8.
+pub fn value_string(w: &mut Writer, out: &mut bytes, value: &[u8]) -> bool {
+    if writer_failed(w) {
+        return false
+    }
+    if w.state != w_key() && w.state != w_done() && !valid_utf8(value) {
+        return writer_fail(w, WriterError::InvalidUtf8)
+    }
+    if !before_value(w, out, (len(value) as i64) * 6 + 2) {
+        return false
+    }
+    write_string(out, value, &w.options)
+    after_value(w)
+    return true
+}
+
+/// Writes a string as the next value. Copies `value` once; `value_string` does not.
+pub fn value_str(w: &mut Writer, out: &mut bytes, value: &str) -> bool {
+    return value_string(w, out, &std::bytes_from_str(value))
+}
+
+/// Writes the value at `id` of `doc`, with everything below it, as the next value, indented to fit where it lands. `MissingNode` when `id` names no node; `NonFiniteNumber` and `OutputTooLarge` as for `serialize`. On failure nothing is appended.
+pub fn value_tree(w: &mut Writer, out: &mut bytes, doc: &Document, id: i32) -> bool {
+    if writer_failed(w) {
+        return false
+    }
+    if !valid(doc, id) && w.state != w_key() && w.state != w_done() {
+        return writer_fail(w, WriterError::MissingNode)
+    }
+    let start = len(out)
+    if !before_value(w, out, 0) {
+        return false
+    }
+    let code = write_tree(doc, id, &w.options, len(w.stack), out)
+    if code != e_none() {
+        shrink(out, start)
+        if code == e_non_finite() {
+            return writer_fail(w, WriterError::NonFiniteNumber)
+        }
+        return writer_fail(w, WriterError::OutputTooLarge)
+    }
+    after_value(w)
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// JSON Lines
+// ---------------------------------------------------------------------------
+
+/// A cursor at the start of a JSON Lines buffer.
+pub fn lines_new() -> Lines {
+    return Lines { pos: 0, start: 0, end: 0, line: 0 }
+}
+
+/// Moves `l` to the next record of `input` (JSON Lines / NDJSON: one JSON text per line) and returns true, or returns false when none is left. Lines end at LF or CRLF; a final line needs no terminator. Lines that are empty or hold only spaces, tabs and carriage returns are skipped, though they still count in `l.line`. The record is `input[l.start:l.end]`, without its line terminator: pass that slice to `parse`. Nothing is validated here. Each call is linear in the bytes it passes.
+pub fn next_line(l: &mut Lines, input: &[u8]) -> bool {
+    let n = len(input)
+    var pos = l.pos
+    if pos < 0 {
+        pos = 0
+    }
+    while pos < n {
+        var e = pos
+        var blank = true
+        while e < n && input[e] != '\n' {
+            if !is_space(input[e]) {
+                blank = false
+            }
+            e += 1
+        }
+        l.line = l.line + 1
+        let s = pos
+        pos = e
+        if pos < n {
+            pos += 1
+        }
+        if !blank {
+            if input[e - 1] == '\r' {
+                e -= 1
+            }
+            l.start = s
+            l.end = e
+            l.pos = pos
+            return true
+        }
+    }
+    l.pos = n
+    l.start = n
+    l.end = n
+    return false
+}
